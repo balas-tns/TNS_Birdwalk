@@ -2,7 +2,7 @@
 {
 'use strict';
 const C = window.TNS_CONFIG;
-const APP_VERSION = 'v24';
+const APP_VERSION = 'v25';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -259,16 +259,18 @@ function route() {
     return;
   }
   if (S.walk && S.walk.active && h !== 'walk') { location.hash = 'walk'; return; }
-  const tab = (h === 'walk' || h === 'history' || h.startsWith('results')) ? 'walk' : h === 'home' ? 'home' : '';
+  const tab = (h === 'walk' || h === 'history' || h.startsWith('results') || h.startsWith('bird-')) ? 'walk' : h === 'home' ? 'home' : '';
   document.querySelectorAll('.navb').forEach((b) => b.setAttribute('aria-current', b.dataset.go === tab ? 'page' : 'false'));
   $('#profileBtn').setAttribute('aria-current', h.startsWith('profile') || h === 'more' ? 'page' : 'false');
   $('#profileBtn').setAttribute('aria-label', h.startsWith('profile') || h === 'more' ? 'Close profile' : 'Profile, settings and credits');
   document.body.classList.toggle('nonav', h.startsWith('profile') || h === 'more');
-  view.classList.toggle('fit', h === 'home' || (h === 'walk' && !!S.walk) || h.startsWith('results-'));
+  view.classList.toggle('fit', h === 'home' || (h === 'walk' && !!S.walk) || h.startsWith('results-') || h.startsWith('bird-'));
+  view.classList.toggle('walkpg', h === 'walk' && !!S.walk);
   if ((h === 'walk' || h === 'history') && !S.walk && S.recover) { location.replace('#home'); return; }   // an interrupted walk is offered on Home
   if (h === 'walk' || h === 'history') { if (S.walk) renderWalk(); else renderHistory(); }
   else if (h.startsWith('profile') || h === 'more') renderMore(h === 'more' ? 'profile' : h);
   else if (h.startsWith('results-')) renderResults(h.slice(8));
+  else if (h.startsWith('bird-')) renderBird(h.slice(5));
   else renderHome();
   fitView();
   if (h !== lastPage) { if (lastPage !== null) focusHeading(); lastPage = h; }
@@ -427,7 +429,22 @@ function setVoiceCmd(on) {
   refreshVoiceUi();
 }
 
+function renderBlocked() {
+  const mic = S.perm.mic === 'denied';
+  const what = mic ? 'Microphone' : 'Location';
+  view.innerHTML = `<div class="blocked">
+    <span class="tile warn">${mic ? '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M4 4l16 16"/></svg>' : '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s7-5.5 7-11a7 7 0 0 0-14 0c0 5.5 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/><path d="M4 4l16 16"/></svg>'}</span>
+    <h1>${what} is off</h1>
+    <p class="muted">${mic ? 'Turn it on so the app can hear birds.' : 'Turn it on to see your route and where each bird was heard.'}</p>
+    <ol class="gsteps"><li>Open <b>Chrome</b> and tap <b>⋮</b>, then <b>Settings</b>.</li><li>Tap <b>Site settings</b>, then <b>${what}</b>.</li><li>Under <b>Blocked</b>, tap this app's address and choose <b>Allow</b>.</li><li>Come back here and tap <b>Check again</b>.</li></ol>
+  </div>
+  <button class="btn" id="permAgain">Check again</button>
+  ${mic ? '' : '<button class="linkish center" id="noGeo">Walk without location</button>'}`;
+  $('#permAgain').addEventListener('click', async () => { await askPermissions(); await readPermissions(); renderHome(); });
+  const ng = $('#noGeo'); if (ng) ng.addEventListener('click', () => { S.skipGeo = true; renderHome(); });
+}
 function renderHome() {
+  if (S.perm && (S.perm.mic === 'denied' || (S.perm.geo === 'denied' && !S.skipGeo)) && !S.recover) { renderBlocked(); return; }
   if (!S.route && allRoutes().length === 1) S.route = ANYWHERE.id;      // only Walk anywhere: pick it for the walker
   const total = S.walks.length, species = new Set();
   S.walks.forEach((w) => w.species.forEach((s) => species.add(s.sci)));
@@ -497,6 +514,16 @@ function renderHome() {
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.deferredInstall = e; if (!INSTALLED) renderGate(); });
 window.addEventListener('appinstalled', () => { S.deferredInstall = null; S.justInstalled = true; if (!INSTALLED) renderGate(); });
 
+/* End-walk panel buttons */
+$('#endGo').addEventListener('click', () => { $('#endDlg').close(); finishWalk(); });
+$('#endKeep').addEventListener('click', () => { $('#endDlg').close(); speak('Keep walking.'); });
+$('#endDlg').addEventListener('click', (e) => { if (e.target.id === 'endDlg') e.target.close(); });
+/* A short message that floats above the bottom bar for a few seconds */
+function toast(msg) {
+  const t = document.createElement('div'); t.className = 'toast'; t.setAttribute('role', 'status'); t.textContent = msg;
+  document.body.appendChild(t); setTimeout(() => t.remove(), 3500);
+}
+
 /* ---------- microphone and location permission ----------
    A web app cannot skip the phone's own "Allow microphone / location?" questions; the browser always asks once.
    What the app can do: ask both together, once, at a moment that makes sense, and explain how to fix a "Block". */
@@ -511,7 +538,7 @@ async function readPermissions() {
   }
   if ((location.hash || '#home') === '#home' && INSTALLED) renderHome();
 }
-function permNeeded() { return S.perm.mic === 'prompt' || S.perm.geo === 'prompt' || S.perm.mic === 'denied' || S.perm.geo === 'denied'; }
+function permNeeded() { return S.perm.mic === 'prompt' || S.perm.mic === 'denied' || ((S.perm.geo === 'prompt' || S.perm.geo === 'denied') && !S.skipGeo); }
 function permHtml() {
   if (S.perm.mic === 'denied' || S.perm.geo === 'denied') {
     const what = S.perm.mic === 'denied' && S.perm.geo === 'denied' ? 'microphone and location are' : S.perm.mic === 'denied' ? 'microphone is' : 'location is';
@@ -810,38 +837,51 @@ function km(track) {
 const fmt = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
 
 let walkTab = 'map';
+/* Sure / Probably / Maybe: plain words instead of percentages on screen (spoken announcements keep the percentage) */
+function conf(s) {
+  if (s.review) return { word: 'Maybe', cls: 'maybe' };
+  return s.best >= 0.8 ? { word: 'Sure', cls: 'sure' } : { word: 'Probably', cls: 'prob' };
+}
+const chip = (s) => { const c = conf(s); return `<span class="cf ${c.cls}">${c.word}</span>`; };
+const BIRD_ICON = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 16c2-6 7-9 12-7l4-2-1.5 4C19 15 15 20 10 20c-3 0-5-1-6-4z"/><path d="M15 10.2v.01"/></svg>';
+const wname = (w) => (w.routeName && w.routeName !== ANYWHERE.name ? w.routeName : 'Bird walk');   // "Walk anywhere" is never shown
+const clock = (t) => new Date(t).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
 function renderWalk() {
   const w = S.walk;
   if (!w) return go('home');
   if (!w.sono) { w.sono = new Array(90).fill(0); w.marks = []; w.sonoN = 0; }
   view.innerHTML = `
-    <div class="walkhead">
-      <div><h1>${w.routeName && w.routeName !== ANYWHERE.name ? esc(w.routeName) : w.active ? 'Walking' : 'Finishing'}</h1>${S.settings.voiceCmd ? `<p class="sub" id="vcStat" aria-hidden="true">${esc(voiceStatusText())}</p>` : ''}</div>
-      <div class="wh-r"><span class="live" id="live" aria-hidden="true"><i></i><span id="liveTxt">Listening</span></span>${VOICE.ok ? `<button class="vcbtn round${S.settings.voiceCmd ? ' on' : ''}" id="vcWalk" aria-pressed="${!!S.settings.voiceCmd}" aria-label="${S.settings.voiceCmd ? 'Voice commands are on. Say stop walk to finish.' : 'Turn on voice commands'}">${ICON.mic}</button>` : ''}</div>
+    <h1 class="sr">${w.routeName && w.routeName !== ANYWHERE.name ? esc(w.routeName) : 'Walking'}</h1>
+    <div class="wstage">
+      <div class="pane${walkTab === 'map' ? '' : ' hide'}" id="paneMap" role="tabpanel" aria-labelledby="tabMap"><div class="map full" id="map" aria-hidden="true"></div></div>
+      <div class="pane${walkTab === 'sp' ? '' : ' hide'}" id="paneSp" role="tabpanel" aria-labelledby="tabSp"><div class="heard" id="latest" aria-hidden="true"><p class="muted">${w.demo ? 'Demo mode: sample birds are added when you finish.' : 'Listening. Each new bird appears here.'}</p></div></div>
+      <div class="wtop">
+        <span class="pillst" id="live" aria-hidden="true"><i></i><span id="liveTxt">Recording</span></span>
+        <div class="seg" role="tablist" aria-label="Walk view">
+          <button role="tab" id="tabMap" aria-controls="paneMap" aria-selected="${walkTab === 'map'}">Map</button>
+          <button role="tab" id="tabSp" aria-controls="paneSp" aria-selected="${walkTab === 'sp'}">Species <span id="tabSpN">0</span></button>
+        </div>
+        <span class="pillst gps" id="gpsTxt" aria-hidden="true">Finding location…</span>
+      </div>
+      ${VOICE.ok ? `<button class="vcbtn round fab${S.settings.voiceCmd ? ' on' : ''}" id="vcWalk" aria-pressed="${!!S.settings.voiceCmd}" aria-label="${S.settings.voiceCmd ? 'Voice commands are on. Say stop walk to finish.' : 'Turn on voice commands'}">${ICON.mic}</button>` : ''}
     </div>
-    <section class="panel" aria-hidden="true">
-      <div class="lbl"><span>Sound, last 90 seconds</span><span id="gpsTxt">Waiting for GPS</span></div>
-      <div class="meter" id="meter"></div>
-      <div class="nums"><div><b id="wTime">00:00</b><span>time</span></div><div><b id="wDist">0.0 km</b><span>distance</span></div><div><b id="wSp">0</b><span>species</span></div></div>
-      <div id="finishBox" class="hide" style="display:flex;flex-direction:column;gap:8px"><p style="font-weight:700">Finishing the analysis…</p><div class="prog"><i id="finBar" style="width:10%"></i></div></div>
-    </section>
-    <div class="tabs" role="tablist" aria-label="Walk view">
-      <button class="tab" role="tab" id="tabMap" aria-controls="paneMap" aria-selected="${walkTab === 'map'}">Map</button>
-      <button class="tab" role="tab" id="tabSp" aria-controls="paneSp" aria-selected="${walkTab === 'sp'}">Species <span id="tabSpN">0</span></button>
-    </div>
-    <div class="pane${walkTab === 'map' ? '' : ' hide'}" id="paneMap" role="tabpanel" aria-labelledby="tabMap"><div class="map" id="map" aria-hidden="true"></div></div>
-    <div class="pane${walkTab === 'sp' ? '' : ' hide'}" id="paneSp" role="tabpanel" aria-labelledby="tabSp"><div class="card heard" id="latest" aria-hidden="true"><p class="muted" style="border:0;padding:6px 0">${w.demo ? 'Demo mode: sample birds are added when you finish.' : 'Listening. Each new bird appears here.'}</p></div></div>
-    <div class="ctrls" id="walkBtns">
-      <div class="rb"><button class="rbtn" id="pause" aria-label="${w.paused ? 'Resume' : 'Pause'}">${w.paused ? ICON.play : ICON.pause}</button><span id="pauseLbl" aria-hidden="true">${w.paused ? 'Resume' : 'Pause'}</span></div>
-      <div class="rb"><button class="rbtn stop" id="finish" aria-label="Stop and finish the walk">${ICON.stop}</button><span id="finishLbl" aria-hidden="true">Stop</span></div>
-      <div class="rb"><button class="rbtn say" id="say" aria-label="Say status">${ICON.say}</button><span aria-hidden="true">Say status</span></div>
-    </div>`;
+    <section class="wsheet">
+      <div class="wstats"><div><b id="wTime">00:00</b><span>Time</span></div><div><b id="wDist">0.0 km</b><span>Distance</span></div><div><b id="wSp">0</b><span>Birds</span></div></div>
+      <button class="lastbird" id="lastBird" aria-label="Show the species list"><span class="av" id="lbIcon"><span class="bars" id="lbBars"></span></span><span class="lbt"><b id="lbName">Listening…</b><small id="lbWhen">${w.routeName && w.routeName !== ANYWHERE.name ? esc(w.routeName) : 'Each new bird appears here'}</small></span>${CHEV}</button>
+      ${S.settings.voiceCmd ? `<p class="vcline" id="vcStat" aria-hidden="true">${esc(voiceStatusText())}</p>` : ''}
+      <div class="wctrl" id="walkBtns">
+        <button class="rbtn" id="pause" aria-label="${w.paused ? 'Resume' : 'Pause'}">${w.paused ? ICON.play : ICON.pause}<span class="sr" id="pauseLbl">${w.paused ? 'Resume' : 'Pause'}</span></button>
+        <button class="btn stopbtn" id="finish">${ICON.stopSm} Stop walk</button>
+        <button class="rbtn say" id="say" aria-label="Say status">${ICON.say}</button>
+      </div>
+    </section>`;
   $('#say').addEventListener('click', () => { announce(walkStatus(false), true); speak(walkStatus(true)); lastSpoken = Date.now(); });
   $('#pause').addEventListener('click', togglePause);
   const pick = (t) => { walkTab = t; $('#tabMap').setAttribute('aria-selected', t === 'map'); $('#tabSp').setAttribute('aria-selected', t === 'sp');
     $('#paneMap').classList.toggle('hide', t !== 'map'); $('#paneSp').classList.toggle('hide', t !== 'sp'); updateWalk(); };
   const vw = $('#vcWalk'); if (vw) vw.addEventListener('click', () => setVoiceCmd(!S.settings.voiceCmd));
   $('#tabMap').addEventListener('click', () => pick('map')); $('#tabSp').addEventListener('click', () => pick('sp'));
+  $('#lastBird').addEventListener('click', () => pick('sp'));
   $('#finish').addEventListener('click', stopPressed);
   clearInterval(tick); tick = setInterval(updateWalk, 1000); updateWalk();
 }
@@ -850,22 +890,30 @@ function updateWalk() {
   const now = w.paused ? w.pausedAt : Date.now();
   $('#wTime').textContent = fmt(now - w.start - w.pausedMs);
   $('#wDist').textContent = km(w.track).toFixed(1) + ' km';
-  $('#wSp').textContent = Object.keys(w.species).length;
-  $('#live').className = 'live' + (w.paused ? ' off' : ''); $('#liveTxt').textContent = w.paused ? 'Paused' : 'Listening';
+  const all = Object.values(w.species).sort((a, b) => b.t - a.t);
+  $('#wSp').textContent = all.length;
+  $('#live').className = 'pillst' + (w.paused ? ' off' : ''); $('#liveTxt').textContent = w.paused ? 'Paused' : 'Recording';
   const last = w.track[w.track.length - 1];
-  $('#gpsTxt').textContent = last ? 'GPS ±' + last.acc + ' m' : 'Waiting for GPS';
+  const g = $('#gpsTxt'); g.textContent = last ? 'Location on' : 'Finding location…'; g.classList.toggle('wait', !last);
   if (!w.sono) { w.sono = new Array(90).fill(0); w.marks = []; w.sonoN = 0; }
   if (!w.paused) { w.sono.push(Math.max(...w.level)); w.sono.shift(); w.sonoN++; w.marks = w.marks.map((k) => ({ i: k.i - 1, name: k.name })).filter((k) => k.i >= 0); }
-  $('#meter').innerHTML = traceSvg(w.sono, w.marks, 360, 96, 'panel');
-  const all = Object.values(w.species).sort((a, b) => b.t - a.t);
   $('#tabSpN').textContent = all.length;
+  if (all.length) {                                   // newest bird in the panel
+    const s = all[0], ago = Math.round((Date.now() - s.t) / 60000);
+    $('#lbIcon').innerHTML = BIRD_ICON;
+    $('#lbName').textContent = nm(s);
+    $('#lbWhen').innerHTML = chip(s) + ' ' + (ago < 1 ? 'Just now' : ago + ' min ago');
+  } else {                                            // live sound bars while nothing is identified yet
+    const lv = w.sono.slice(-7), mx = Math.max(0.05, ...lv);
+    const b = $('#lbBars'); if (b) b.innerHTML = lv.map((v) => `<i style="height:${Math.round(6 + 18 * (v / mx))}px"></i>`).join('');
+  }
   const box = $('#latest');
   if (all.length && !$('#paneSp').classList.contains('hide')) {        // no scrolling: show as many as fit, newest first, then "and N more"
-    const row = (s) => `<p><b>${gdot(s.group)}${esc(s.common)}</b><span>${Math.round(s.best * 100)}% sure${s.count > 1 ? ', ' + s.count + ' calls' : ''}</span></p>`;
+    const row = (s) => `<p><span class="av">${BIRD_ICON}</span><span class="lbt"><b>${gdot(s.group)}${esc(nm(s))}</b><small>${chip(s)} ${esc(clock(s.t))}${s.count > 1 ? ', ' + s.count + ' calls' : ''}</small></span></p>`;
     let n = all.length;
     box.innerHTML = all.map(row).join('');
     while (n > 1 && box.scrollHeight > box.clientHeight + 1) {
-      n--; box.innerHTML = all.slice(0, n).map(row).join('') + `<p class="muted"><span>and ${all.length - n} more, listed when you finish</span></p>`;
+      n--; box.innerHTML = all.slice(0, n).map(row).join('') + `<p class="more"><span>and ${all.length - n} more, listed when you finish</span></p>`;
     }
   }
   if (!$('#paneMap').classList.contains('hide')) drawMap($('#map'), w.track, Object.values(w.species));
@@ -877,22 +925,28 @@ const ICON = {
   pause: '<svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/></svg>',
   play: '<svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
   stop: '<svg width="36" height="36" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  stopSm: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  back: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>',
+  route: '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H14a3 3 0 0 0 0-6h-4a3 3 0 0 1 0-6h5.5"/></svg>',
   say: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/></svg>'
 };
-let stopArmed = null;
-function stopPressed() {                    // two taps to finish, so a brush in a pocket can't end the walk
-  const b = $('#finish'), l = $('#finishLbl');
-  if (stopArmed) { clearTimeout(stopArmed); stopArmed = null; finishWalk(); return; }
-  b.classList.add('armed'); l.textContent = 'Tap again to finish'; b.setAttribute('aria-label', 'Tap again to finish the walk');
-  buzz(80); tell('Tap Stop again to finish the walk.');
-  stopArmed = setTimeout(() => { stopArmed = null; if ($('#finish')) { b.classList.remove('armed'); l.textContent = 'Stop'; b.setAttribute('aria-label', 'Stop and finish the walk'); } }, 4000);
+/* Stop opens an "End this walk?" panel, so a brush in a pocket can't end the walk.
+   The spoken command "Stop walk" finishes straight away. */
+function stopPressed() {
+  const w = S.walk; if (!w) return;
+  const d = $('#endDlg');
+  const mins = Math.max(1, Math.round(((w.paused ? w.pausedAt : Date.now()) - w.start - w.pausedMs) / 60000));
+  $('#endSum').textContent = `${mins} min, ${km(w.track).toFixed(1)} km, ${plural(Object.keys(w.species).length, 'bird')}`;
+  buzz(80);
+  d.showModal();
+  speak('End this walk? Tap End walk, or Keep walking.');
 }
 function togglePause() {
   const w = S.walk; if (!w) return;
   if (!w.paused) { w.paused = true; w.pausedAt = Date.now(); audio.ctx.suspend(); }
   else { w.pausedMs += Date.now() - w.pausedAt; w.paused = false; w.anchors.push({ audioSec: w.sentSec, wall: Date.now() }); audio.ctx.resume(); }
   const pb = $('#pause'); pb.innerHTML = w.paused ? ICON.play : ICON.pause; pb.setAttribute('aria-label', w.paused ? 'Resume' : 'Pause');
-  $('#pauseLbl').textContent = w.paused ? 'Resume' : 'Pause'; updateWalk();
+  const pl = $('#pauseLbl'); if (pl) pl.textContent = w.paused ? 'Resume' : 'Pause'; updateWalk();
   buzz(w.paused ? 200 : [100, 60, 100]);
   checkpoint(true);
   say(w.paused ? 'paused' : 'resumed', []);
@@ -902,7 +956,9 @@ async function finishWalk() {
   if (w.paused) togglePause();
   w.active = false; w.end = Date.now();
   clearInterval(tick);
-  $('#walkBtns').classList.add('hide'); $('#finishBox').classList.remove('hide');
+  try { const dl = $('#endDlg'); if (dl.open) dl.close(); } catch (e) {}
+  view.classList.remove('fit', 't1', 't2', 't3');
+  view.innerHTML = `<div class="saving" role="status"><svg width="64" height="64" viewBox="0 0 64 64" fill="none" aria-hidden="true"><circle cx="32" cy="32" r="26" stroke="var(--mist)" stroke-width="6"/><path class="spin" d="M32 6a26 26 0 0 1 26 26" stroke="var(--forest)" stroke-width="6" stroke-linecap="round"/></svg><h1>Saving your walk…</h1><div class="prog"><i id="finBar" style="width:10%"></i></div><p class="muted">Checking the last few seconds of sound.</p></div>`;
   say('finishing', []);
   try { audio.proc.disconnect(); audio.src.disconnect(); audio.stream.getTracks().forEach((t) => t.stop()); audio.ctx.close(); } catch (e) {}
   if (geoWatch != null) navigator.geolocation.clearWatch(geoWatch);
@@ -916,7 +972,7 @@ async function finishWalk() {
     clearInterval(bar);
   } else if (w.demo) addDemo(w);
   saveWalk(w); clearCheckpoint();
-  S.lastWalk = w; S.walk = null;
+  S.lastWalk = w; S.walk = null; S.resFrom = 'home';
   go('results-' + w.id);
   buzz([400, 100, 400]);
   const top = Object.values(w.species).sort((a, b) => b.count - a.count), n = top.length, more = Math.max(0, n - 8);
@@ -965,113 +1021,126 @@ function saveWalk(w) {
 }
 
 /* ---------- results ---------- */
-let resFilter = 'All', player = null;
-let resTab = 'species';
+let player = null;
+function playClip(blob) {
+  if (player) { player.pause(); URL.revokeObjectURL(player.src); }
+  player = new Audio(URL.createObjectURL(blob)); player.play().catch(() => {});
+}
+/* Send a walk (and its sound clips) to TNS. Returns { ok, msg }. */
+async function sendWalk(w, progress) {
+  try {
+    // text/plain keeps this a "simple" request, which Google Apps Script accepts from any website
+    const r = await fetch(C.uploadUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(w) });
+    let j = {}; try { j = await r.json(); } catch (e) {}
+    if (!(r.ok && j.ok !== false)) return { ok: false, msg: j.error || 'the server said ' + r.status };
+    w.submitted = Date.now(); store.set('tnsWalks', S.walks);
+    if (S.settings.sendClips && !w.demo) {
+      uploading = true;
+      const c = await uploadClips(w, progress);
+      uploading = false;
+      if (c.error) return { ok: true, msg: `Sent to TNS. ${c.sent} of ${c.total} sound clips sent; the rest will be tried again later.` };
+    }
+    return { ok: true, msg: j.duplicate ? 'Already sent to TNS.' : 'Sent to TNS. Thank you!' };
+  } catch (e) { uploading = false; return { ok: false, msg: 'no internet connection' }; }
+}
 function renderResults(id) {
   const w = S.walks.find((x) => x.id === id);
   if (!w) { view.innerHTML = '<p class="empty">That walk is no longer on this phone.</p>'; return; }
-  if (!CLIPS[id] || !CLIPS[id]._loaded) loadClips(id).then((m) => { m._loaded = true; if (location.hash === '#results-' + id && Object.keys(m).length > 1) renderResults(id); });
-  const groups = ['All'].concat([...new Set(w.species.map((s) => s.group))]).concat(w.species.some((s) => s.review) ? ['Under review'] : []);
-  if (!groups.includes(resFilter)) resFilter = 'All';
-  const list = w.species.filter((s) => resFilter === 'All' || (resFilter === 'Under review' ? s.review : s.group === resFilter));
+  if (!CLIPS[id] || !CLIPS[id]._loaded) loadClips(id).then((m) => { m._loaded = true; });
   const d = new Date(w.start);
-  const clipFor = (s) => (CLIPS[id] || {})[s.sci] || null;
-  const nRev = w.species.filter((s) => s.review).length;
+  const list = w.species.slice().sort((a, b) => (a.firstHeard || 0) - (b.firstHeard || 0));
+  const n = w.species.length, canSend = C.uploadUrl && n > 0 && !w.submitted;
   view.innerHTML = `
-    <div class="reshead"><div>
-      <h1>${plural(w.species.length, 'species', 'species')} heard</h1>
-      <p class="muted">${esc(w.routeName)}, ${esc(d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }))}. ${fmt(w.end - w.start)}, ${w.km.toFixed(1)} km${w.demo ? '. Demo sample data' : ''}${w.humanWindowsRemoved ? `. ${w.humanWindowsRemoved} stretches with voices discarded` : ''}.</p></div>
-      ${w.species.length ? `<button class="vcbtn round" id="readAll" aria-label="Read the bird list aloud">${ICON.say}</button>` : ''}
+    <div class="bar"><button class="iconbtn" id="rBack" aria-label="Back">${ICON.back}</button><div class="bart"><h1>${esc(wname(w))}</h1><p class="muted">${esc(d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' }))}, ${esc(clock(w.start))}${w.demo ? ', demo data' : ''}</p></div>${n ? `<button class="iconbtn" id="readAll" aria-label="Read the bird list aloud">${ICON.say}</button>` : '<span style="width:44px"></span>'}</div>
+    <div class="card mapcard"><div class="map" id="rmap" aria-hidden="true"></div></div>
+    <div class="card wstats flat"><div><b>${Math.max(1, Math.round((w.end - w.start) / 60000))} min</b><span>Time</span></div><div><b>${w.km.toFixed(1)} km</b><span>Distance</span></div><div><b>${n}</b><span>Birds</span></div></div>
+    <div class="card birdlist">
+      ${n ? list.map((s) => `<button class="brow" data-sci="${esc(s.sci)}" aria-label="${esc(nm(s))}, ${conf(s).word}, ${s.count} ${s.count === 1 ? 'call' : 'calls'}. Open details.">
+        <span class="av">${BIRD_ICON}</span><span class="lbt"><b>${gdot(s.group)}${esc(nm(s))}</b><small>${chip(s)} ${s.firstHeard ? esc(clock(s.firstHeard)) : ''}${s.count > 1 ? ', ' + s.count + ' calls' : ''}</small></span>${CHEV}</button>`).join('')
+      : '<p class="empty">No birds heard on this walk.</p>'}
     </div>
-    <div class="tabs noprint" role="tablist" aria-label="Walk results">
-      <button class="tab" role="tab" id="rtabSp" aria-controls="rpaneSp" aria-selected="${resTab === 'species'}">Species <span>${w.species.length}</span></button>
-      <button class="tab" role="tab" id="rtabMap" aria-controls="rpaneMap" aria-selected="${resTab === 'map'}">Map</button>
-    </div>
-    <div class="pane${resTab === 'map' ? ' hide' : ''}" id="rpaneSp" role="tabpanel" aria-labelledby="rtabSp">
-      ${groups.length > 2 || nRev ? `<div class="chips noprint" role="group" aria-label="Show only">${groups.map((g) => `<button class="chip" data-f="${esc(g)}" aria-pressed="${g === resFilter}">${esc(g)} ${g === 'All' ? w.species.length : g === 'Under review' ? nRev : w.species.filter((s) => s.group === g).length}</button>`).join('')}</div>` : ''}
-      <div class="splist">
-      ${list.length ? list.map((s, k) => {
-        const c = clipFor(s);
-        return `<div class="sp" role="group" aria-label="${esc(s.common)}, ${s.review ? 'under review' : Math.round(s.best * 100) + ' percent sure'}, ${plural(s.count, 'call')}">
-          <button class="play" data-play="${k}" ${c ? '' : 'disabled'} aria-label="${c ? 'Play recording of ' + esc(s.common) : 'No recording kept'}"><svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
-          <div class="nm"><b>${gdot(s.group)}${esc(s.common)}</b><i lang="la">${esc(s.sci)}</i></div>
-          <div class="rt"><span class="pill ${s.review ? 'rev' : ''}">${s.review ? 'Review' : Math.round(s.best * 100) + '%'}</span><span>${s.count} ${s.count === 1 ? 'call' : 'calls'}</span></div>
-        </div>`;
-      }).join('') : `<p class="empty">${w.species.length ? 'Nothing in this group.' : 'No birds were identified on this walk.'}</p>`}
-      </div>
-    </div>
-    <div class="pane${resTab === 'map' ? '' : ' hide'}" id="rpaneMap" role="tabpanel" aria-labelledby="rtabMap"><div class="map" id="rmap" aria-hidden="true"></div></div>
     <div class="resfoot noprint">
-      ${w.submitted ? '' : `<div class="fields2">
-        <label class="f">Walk name<input id="rName" maxlength="60" value="${esc(w.routeName)}"></label>
+      ${w.submitted ? `<p class="okline">Sent to TNS on ${esc(new Date(w.submitted).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}.</p>` + (!w.clipsDone && !w.demo && S.settings.sendClips ? '<button class="linkish" id="resendClips">Send the sound clips now</button>' : '') : ''}
+      ${canSend ? `<div class="fields2">
+        <label class="f">Walk name<input id="rName" maxlength="60" placeholder="e.g. Talakona trail" value="${esc(w.routeName === ANYWHERE.name ? '' : w.routeName)}"></label>
         <label class="f">Your name<input id="rWalker" maxlength="60" autocomplete="name" placeholder="Optional" value="${esc(w.walker || '')}"></label>
-      </div>`}
-      ${C.uploadUrl ? (w.submitted ? '<p class="banner small">Sent to TNS on ' + esc(new Date(w.submitted).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })) + '.</p>' + (!w.clipsDone && !w.demo && S.settings.sendClips ? '<button class="btn alt small" id="resendClips">Send the sound clips now</button>' : '') : '<button class="btn" id="submit">' + (w.demo ? 'Submit to TNS (marked as demo)' : 'Submit to TNS') + '</button>') : '<p class="muted">Submitting to TNS turns on once the TNS server address is set in config.js.</p>'}
+      </div>` : ''}
+      <p class="banner err hide" id="sendErr" role="alert"></p>
+      <button class="btn" id="done">${canSend ? 'Done' : 'Done'}</button>
+      ${canSend ? '<p class="muted center">Done sends this walk to TNS.</p>' : !w.submitted && n === 0 ? '<p class="muted center">Nothing to send: no birds were heard.</p>' : ''}
       <details class="more"><summary>Download or delete this walk</summary>
-        <div class="row"><button class="btn alt small" id="dlJson" aria-label="Download walk data">Walk data (JSON)</button><button class="btn alt small" id="dlGpx" aria-label="Download route as GPX">Route (GPX)</button></div>
+        <div class="row"><button class="btn alt small" id="dlJson">Walk data (JSON)</button><button class="btn alt small" id="dlGpx">Route (GPX)</button></div>
         <button class="linkish danger" id="del">Delete this walk from the phone</button>
       </details>
     </div>`;
-  const showRes = (t) => {
-    resTab = t;
-    $('#rtabSp').setAttribute('aria-selected', t === 'species'); $('#rtabMap').setAttribute('aria-selected', t === 'map');
-    $('#rpaneSp').classList.toggle('hide', t !== 'species'); $('#rpaneMap').classList.toggle('hide', t !== 'map');
-    if (t === 'map') drawMap($('#rmap'), w.track, w.species);
-  };
-  $('#rtabSp').addEventListener('click', () => showRes('species'));
-  $('#rtabMap').addEventListener('click', () => showRes('map'));
-  const mo = view.querySelector('details.more');
-  mo.addEventListener('toggle', () => { const f = view.querySelector('.resfoot'); if (mo.open) f.classList.add('open'); else f.classList.remove('open'); });
-  if (resTab === 'map') drawMap($('#rmap'), w.track, w.species);
-  view.querySelectorAll('[data-f]').forEach((b) => b.addEventListener('click', () => {
-    resFilter = b.dataset.f; renderResults(id);
-    const again = view.querySelector(`[data-f="${CSS.escape(resFilter)}"]`); if (again) again.focus();
-    announce('Showing ' + (resFilter === 'All' ? 'all species' : resFilter) + ': ' + view.querySelectorAll('.sp').length + '.');
-  }));
+  drawMap($('#rmap'), w.track, w.species);
+  const leave = () => go(S.resFrom === 'history' ? 'history' : 'home');
+  $('#rBack').addEventListener('click', () => go('history'));
+  view.querySelectorAll('[data-sci]').forEach((b) => b.addEventListener('click', () => go('bird-' + id + '~' + encodeURIComponent(b.dataset.sci))));
   const ra = $('#readAll');
   if (ra) ra.addEventListener('click', () => {
     const sorted = w.species.slice().sort((a, b) => b.count - a.count);
     const t = (f, name) => f('list', sorted.length, sorted.map((s) => f('listItem', name(s), Math.round(s.best * 100), s.count, s.review)).join('. '));
     if ('speechSynthesis' in window) { speechSynthesis.cancel(); speak(t(P, nm), true); } else announce(t(E, (s) => s.common), true);
   });
-  view.querySelectorAll('[data-play]').forEach((b) => b.addEventListener('click', () => {
-    const c = clipFor(list[+b.dataset.play]); if (!c) return;
-    if (player) { player.pause(); URL.revokeObjectURL(player.src); }
-    player = new Audio(URL.createObjectURL(c)); player.play().catch(() => {});
-  }));
+  const mo = view.querySelector('details.more');
+  mo.addEventListener('toggle', () => view.querySelector('.resfoot').classList.toggle('open', mo.open));
   $('#dlJson').addEventListener('click', () => download(`tns-walk-${w.id}.json`, JSON.stringify(w, null, 1), 'application/json'));
   $('#dlGpx').addEventListener('click', () => download(`tns-walk-${w.id}.gpx`, gpx(w), 'application/gpx+xml'));
   $('#del').addEventListener('click', () => { S.walks = S.walks.filter((x) => x.id !== id); store.set('tnsWalks', S.walks); deleteClips([id]); go('history'); });
   const rc = $('#resendClips');
   if (rc) rc.addEventListener('click', async () => {
     rc.disabled = true;
-    const r = await uploadClips(w, (n, t) => { rc.textContent = `Sending sound clips ${n + 1} of ${t}…`; });
+    const r = await uploadClips(w, (k, t) => { rc.textContent = `Sending sound clips ${k + 1} of ${t}…`; });
     rc.textContent = r.error ? `${r.sent} of ${r.total} clips sent: ${r.error}. Tap to try again.` : 'Sound clips sent to TNS.'; rc.disabled = !r.error;
     announce(rc.textContent);
   });
   const rn = $('#rName'), rw = $('#rWalker');
-  if (rn) rn.addEventListener('change', () => { w.routeName = rn.value.trim().slice(0, 60) || ANYWHERE.name; store.set('tnsWalks', S.walks); announce('Walk name saved.'); });
-  if (rw) rw.addEventListener('change', () => { w.walker = rw.value.trim().slice(0, 60) || null; if (w.walker) { S.settings.name = w.walker; saveSettings(); } store.set('tnsWalks', S.walks); announce('Name saved.'); });
-  const sub = $('#submit');
-  if (sub) sub.addEventListener('click', async () => {
-    sub.disabled = true; sub.textContent = 'Sending…'; announce('Sending to TNS.');
-    try {
-      // text/plain keeps this a "simple" request, which Google Apps Script accepts from any website
-      const r = await fetch(C.uploadUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(w) });
-      let j = {}; try { j = await r.json(); } catch (e) {}
-      if (r.ok && j.ok !== false) {
-        w.submitted = Date.now(); store.set('tnsWalks', S.walks);
-        const done = j.duplicate ? 'Already sent to TNS' : 'Sent to TNS. Thank you!';
-        if (S.settings.sendClips && !w.demo) {
-          uploading = true;
-          const c = await uploadClips(w, (n, t) => { sub.textContent = `Walk sent. Sending sound clips ${n + 1} of ${t}…`; });
-          uploading = false;
-          sub.textContent = c.error ? `${done} ${c.sent} of ${c.total} sound clips sent (${c.error}). They will be tried again later.` : c.total ? `${done} ${c.total} sound ${c.total === 1 ? 'clip' : 'clips'} included.` : done;
-        } else sub.textContent = done;
-        announce(sub.textContent); speak(P('sent')); buzz(200);
-      } else { sub.textContent = 'Not sent: ' + (j.error || 'server said ' + r.status) + '. Tap to retry.'; sub.disabled = false; announce(sub.textContent, true); speak(P('notSent')); }
-    } catch (e) { sub.textContent = 'Not sent: no connection. Tap to retry later.'; sub.disabled = false; announce(sub.textContent, true); speak(P('notSent')); }
+  if (rn) rn.addEventListener('change', () => { w.routeName = rn.value.trim().slice(0, 60) || ANYWHERE.name; store.set('tnsWalks', S.walks); });
+  if (rw) rw.addEventListener('change', () => { w.walker = rw.value.trim().slice(0, 60) || null; if (w.walker) { S.settings.name = w.walker; saveSettings(); } store.set('tnsWalks', S.walks); });
+  /* Done: a walk with at least one bird is sent to TNS (with its sound clips); a walk with no birds is not sent. */
+  $('#done').addEventListener('click', async () => {
+    if (!canSend) { leave(); return; }
+    if (rn) { w.routeName = rn.value.trim().slice(0, 60) || ANYWHERE.name; }
+    if (rw) { w.walker = rw.value.trim().slice(0, 60) || null; }
+    store.set('tnsWalks', S.walks);
+    view.classList.remove('fit', 't1', 't2', 't3');
+    view.innerHTML = `<div class="saving" role="status"><svg width="64" height="64" viewBox="0 0 64 64" fill="none" aria-hidden="true"><circle cx="32" cy="32" r="26" stroke="var(--mist)" stroke-width="6"/><path class="spin" d="M32 6a26 26 0 0 1 26 26" stroke="var(--forest)" stroke-width="6" stroke-linecap="round"/></svg><h1>Sending to TNS…</h1><p class="muted" id="sendMsg">The walk first, then the sound clips.</p></div>`;
+    announce('Sending to TNS.');
+    const r = await sendWalk(w, (k, t) => { const m = $('#sendMsg'); if (m) m.textContent = `Sending sound clip ${k + 1} of ${t}…`; });
+    if (r.ok) { buzz(200); speak(P('sent')); leave(); toast(r.msg); }
+    else {
+      speak(P('notSent'));
+      view.classList.add('fit'); renderResults(id); fitView();
+      const e = $('#sendErr'); e.textContent = `Not sent: ${r.msg}. The walk is saved on this phone. Tap Done to try again, or open it later from Walks.`; e.classList.remove('hide');
+      announce(e.textContent, true);
+    }
   });
+}
+
+/* ---------- one bird ---------- */
+function renderBird(arg) {
+  const [id, enc] = arg.split('~'), sci = decodeURIComponent(enc || '');
+  const w = S.walks.find((x) => x.id === id), s = w && w.species.find((x) => x.sci === sci);
+  if (!s) { go('history'); return; }
+  const show = () => {
+    const c = (CLIPS[id] || {})[sci];
+    const local = nm(s) !== s.common ? s.common : '';
+    view.innerHTML = `
+      <div class="bar"><button class="iconbtn" id="bBack" aria-label="Back to the walk">${ICON.back}</button><div class="bart"><p class="bartitle">${esc(wname(w))}</p></div><span style="width:44px"></span></div>
+      <div class="birdhead"><span class="av big">${BIRD_ICON}</span><div><h1>${esc(nm(s))}</h1><p class="muted"><i lang="la">${esc(s.sci)}</i>${local ? ', ' + esc(local) : ''}</p><p class="chips1">${chip(s)}<span class="muted">${s.count} ${s.count === 1 ? 'call' : 'calls'}${s.review ? ', waiting for a TNS expert' : ''}</span></p></div></div>
+      <div class="card playcard">
+        <button class="play" id="bPlay" ${c ? '' : 'disabled'} aria-label="${c ? 'Play the recording' : 'No recording kept'}"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg></button>
+        <span class="bars static" aria-hidden="true">${[10, 20, 14, 26, 12, 18, 8, 22, 14, 18, 10].map((h) => `<i style="height:${h}px"></i>`).join('')}</span>
+        <span class="muted">${c ? 'Clearest call' : 'No recording kept'}</span>
+      </div>
+      <div class="card mapcard grow"><div class="map" id="bmap" aria-hidden="true"></div><p class="mapcap">${s.firstHeard ? 'First heard at ' + esc(clock(s.firstHeard)) : 'Time not recorded'}${s.lat == null ? ', no location' : s.estimated ? ', place estimated' : ''}</p></div>`;
+    drawMap($('#bmap'), w.track, [s]);
+    $('#bBack').addEventListener('click', () => history.length > 1 ? history.back() : go('results-' + id));
+    const pb = $('#bPlay'); if (pb && c) pb.addEventListener('click', () => playClip(c));
+  };
+  show();
+  if (!CLIPS[id] || !CLIPS[id]._loaded) loadClips(id).then((m) => { m._loaded = true; if (location.hash.startsWith('#bird-' + id)) show(); });
 }
 function download(name, text, type) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name;
@@ -1103,16 +1172,24 @@ function drawMap(el, track, species) {
 }
 
 /* ---------- history ---------- */
+function thumb(track) {
+  const pts = (track || []).filter((p) => p.acc == null || p.acc < 100);
+  if (pts.length < 2) return '<svg viewBox="0 0 76 76" aria-hidden="true"></svg>';
+  let a = Infinity, b = -Infinity, c = Infinity, d = -Infinity;
+  pts.forEach((p) => { a = Math.min(a, p.lat); b = Math.max(b, p.lat); c = Math.min(c, p.lon); d = Math.max(d, p.lon); });
+  const k = Math.cos(((a + b) / 2) * Math.PI / 180), sc = 56 / Math.max((d - c) * k, b - a, 0.0003);
+  const X = (p) => (38 + (p.lon - (c + d) / 2) * k * sc).toFixed(1), Y = (p) => (38 - (p.lat - (a + b) / 2) * sc).toFixed(1);
+  return `<svg viewBox="0 0 76 76" aria-hidden="true"><path d="${pts.map((p, i) => (i ? 'L' : 'M') + X(p) + ' ' + Y(p)).join(' ')}" fill="none" style="stroke:var(--track)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
 function renderHistory() {
-  view.innerHTML = `<h1>Walks</h1>
-    <p class="muted">No walk is running. Tap the microphone on Home to start one${VOICE.ok && S.settings.voiceCmd ? ', or say “Start walk”' : ''}.</p>
-    ${S.walks.length ? '<div class="list">' + S.walks.map((w) => `
-      <button class="route" data-id="${esc(w.id)}" aria-label="${esc(w.routeName)}, ${esc(new Date(w.start).toLocaleString('en-IN', { day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }))}, ${w.km.toFixed(1)} kilometres, ${plural(w.species.length, 'species', 'species')}${w.demo ? ', demo' : ''}">
-        <span class="ic"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="color:var(--forest)"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
-        <span style="flex:1"><b>${esc(w.routeName)}</b><span class="muted">${esc(new Date(w.start).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}, ${w.km.toFixed(1)} km</span></span>
-        <span class="tag">${plural(w.species.length, 'species', 'species')}${w.demo ? ', demo' : ''}</span>
-      </button>`).join('') + '</div>' : '<p class="empty">No walks yet. Start one from Home.</p>'}`;
-  view.querySelectorAll('[data-id]').forEach((b) => b.addEventListener('click', () => go('results-' + b.dataset.id)));
+  view.innerHTML = `<h1>My walks</h1>
+    ${S.walks.length ? '<div class="wlist">' + S.walks.map((w) => {
+      const mins = Math.max(1, Math.round((w.end - w.start) / 60000)), unsent = !w.submitted && w.species.length && C.uploadUrl;
+      return `<button class="wcard" data-id="${esc(w.id)}" aria-label="${esc(wname(w))}, ${esc(new Date(w.start).toLocaleString('en-IN', { day: 'numeric', month: 'long', hour: 'numeric', minute: '2-digit' }))}, ${mins} minutes, ${w.km.toFixed(1)} kilometres, ${plural(w.species.length, 'bird')}${unsent ? ', not sent to TNS yet' : ''}">
+        <span class="thumb">${thumb(w.track)}</span>
+        <span class="lbt"><b>${esc(wname(w))}</b><small>${esc(new Date(w.start).toLocaleString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}</small><small>${mins} min, ${w.km.toFixed(1)} km, ${plural(w.species.length, 'bird')}${w.demo ? ', demo' : ''}</small>${unsent ? '<span class="cf maybe">Not sent</span>' : ''}</span>${CHEV}</button>`;
+    }).join('') + '</div>' : `<div class="emptybig"><span class="tile">${ICON.route}</span><b>No walks yet</b><p class="muted">Tap the microphone on Home to start${VOICE.ok && S.settings.voiceCmd ? ', or say “Start walk”' : ''}.</p></div>`}`;
+  view.querySelectorAll('[data-id]').forEach((b) => b.addEventListener('click', () => { S.resFrom = 'history'; go('results-' + b.dataset.id); }));
 }
 
 /* ---------- share & settings ---------- */
