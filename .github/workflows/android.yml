@@ -47,15 +47,8 @@ jobs:
 
       - name: App icon from icons/icon-512.png
         run: |
-          RES=android/app/src/main/res
-          rm -rf $RES/mipmap-anydpi-v26
-          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
-            n=${d%%:*}; s=${d##*:}
-            mkdir -p $RES/mipmap-$n
-            convert icons/icon-512.png -resize ${s}x${s} $RES/mipmap-$n/ic_launcher.png
-            cp $RES/mipmap-$n/ic_launcher.png $RES/mipmap-$n/ic_launcher_round.png
-            rm -f $RES/mipmap-$n/ic_launcher_foreground.png
-          done
+          pip install --quiet pillow
+          python3 android-res/icons.py android/app/src/main/res
 
       - name: Sync
         run: npx cap sync android
