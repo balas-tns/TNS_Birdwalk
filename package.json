@@ -1,0 +1,13 @@
+{
+  "name": "tns-birdwalk-android",
+  "private": true,
+  "description": "Android wrapper for TNS Bird Walk. Only used by the 'Build Android app' workflow; the web app itself needs none of this.",
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capawesome-team/capacitor-android-foreground-service": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}

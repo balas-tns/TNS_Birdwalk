@@ -1,0 +1,13 @@
+{
+  "appId": "in.org.tns.birdwalk",
+  "appName": "TNS Bird Walk",
+  "webDir": "android-shell",
+  "server": {
+    "url": "https://balas-tns.github.io/TNS_Birdwalk/",
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

@@ -6,7 +6,7 @@
 const ORT_VERSION = '1.20.1';
 const ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VERSION + '/dist/';
 
-let cfg = null, session = null, geoSession = null, labels = [];
+let cfg = null, session = null, geoSession = null, labels = [], geoErr = '';
 let feedPlan = null;            // {name, type, shape} that worked for the audio model
 let N = 96000, SR = 32000;      // window length in samples, target sample rate
 let srcRate = 48000, resPos = 0, srcBuf = new Float32Array(0), prev = [0, 0];
@@ -17,7 +17,7 @@ self.onmessage = async (e) => {
   try {
     if (m.type === 'init') await init(m.config);
     else if (m.type === 'geo') await runGeo(m.lat, m.lon, m.week);
-    else if (m.type === 'start') reset(m.rate);
+    else if (m.type === 'start') reset(m.rate, m.keep);
     else if (m.type === 'audio') { pushAudio(m.data); pump(); }
     else if (m.type === 'flush') { flushing = true; pump(); }
   } catch (err) {
@@ -44,10 +44,10 @@ async function init(config) {
       const gb = await fetchModel(cfg.model.geoModelUrl);
       geoSession = await ort.InferenceSession.create(gb, { executionProviders: ['wasm'] });
       geo = true;
-    } catch (err) { geoSession = null; }
+    } catch (err) { geoSession = null; geoErr = String(err && err.message || err); }
   }
   self.postMessage({
-    type: 'ready', labels, geo,
+    type: 'ready', labels, geo, geoErr,
     info: { inputs: session.inputNames, outputs: session.outputNames, windowSamples: N, sampleRate: SR }
   });
 }
@@ -112,15 +112,16 @@ function parseLabels(text, mc) {
     if (want) { const i = head.indexOf(String(want).toLowerCase()); if (i >= 0) return i; }
     return head.findIndex(h => re.test(h));
   };
-  let sciC = -1, comC = -1, grpC = -1, labC = -1, body = rows;
+  let sciC = -1, comC = -1, grpC = -1, labC = -1, geoC = -1, body = rows;
   if (isHeader) {
     sciC = find(null, /sci/);
     comC = find(mc.commonNameColumn, /common|com_name|^en$|_en$|english|vernacular/);
     grpC = find(mc.groupColumn, /class|group|taxon/);
     labC = find(null, /label|species/);
+    geoC = head.indexOf('geo_ix');                   // BirdNET+ V3: the row's position in the location model's output
     body = rows.slice(1);
   }
-  return body.map(f => {
+  return body.map((f, row) => {
     let sci = '', common = '', group = '';
     if (isHeader) {
       sci = sciC >= 0 ? f[sciC] || '' : '';
@@ -134,7 +135,8 @@ function parseLabels(text, mc) {
     } else { sci = f[0]; common = f[1]; group = f[2] || ''; }
     const human = /homo sapiens|\bhuman\b/i.test(sci + ' ' + common);
     const nonAnimal = !human && (/non.?animal|noise|anthrop|environment|abiotic/i.test(group) || (!group && sci && !/\s/.test(sci)));
-    return { sci, common: common || sci, group: friendlyGroup(group), human, nonAnimal };
+    const g = geoC >= 0 ? parseInt(f[geoC], 10) : row;
+    return { sci, common: common || sci, group: friendlyGroup(group), human, nonAnimal, geo: Number.isFinite(g) ? g : -1 };
   });
 }
 function friendlyGroup(g) {
@@ -149,7 +151,7 @@ function friendlyGroup(g) {
 
 /* ---------- geomodel ---------- */
 async function runGeo(lat, lon, week) {
-  if (!geoSession) { self.postMessage({ type: 'geo', ok: false }); return; }
+  if (!geoSession) { self.postMessage({ type: 'geo', ok: false, why: 'the location model is not loaded' }); return; }
   const name = geoSession.inputNames[0];
   const vals = new Float32Array([lat, lon, week]);
   let res = null;
@@ -163,17 +165,24 @@ async function runGeo(lat, lon, week) {
     }
     if (res) break;
   }
-  if (!res) { self.postMessage({ type: 'geo', ok: false }); return; }
-  const scores = pickScores(res, labels.length);
-  if (!scores) { self.postMessage({ type: 'geo', ok: false }); return; }
+  if (!res) { self.postMessage({ type: 'geo', ok: false, why: 'the location model did not accept the input' }); return; }
+  /* v26 fix: the location model scores 10,048 species, the label list has 10,064 rows (16 extra sound classes such as
+     Human and Engine). Earlier versions required the two to match, so the filter silently never ran. Now each label is
+     mapped to its own place in the location model's output through the geo_ix column. */
+  const out = res[Object.keys(res)[0]];
+  const raw = out.type === 'float16' ? fromHalf(out.data) : out.data;
   const allowed = [];
-  for (let i = 0; i < scores.length; i++) if (scores[i] >= cfg.geoThreshold) allowed.push(i);
-  self.postMessage({ type: 'geo', ok: true, allowed });
+  for (let i = 0; i < labels.length; i++) {
+    const g = labels[i].geo;
+    if (g >= 0 && g < raw.length && raw[g] >= cfg.geoThreshold) allowed.push(i);
+  }
+  self.postMessage({ type: 'geo', ok: allowed.length > 0, allowed, why: allowed.length ? '' : 'no species passed' });
 }
 
 /* ---------- audio in: resample to 32 kHz ---------- */
-function reset(rate) {
+function reset(rate, keep) {
   srcRate = rate || 48000; resPos = 0; srcBuf = new Float32Array(0); prev = [0, 0];
+  if (keep) return;               // microphone restarted mid-walk: keep the clock and any sound not yet analysed
   outBuf = new Float32Array(0); windowIndex = 0; flushing = false;
 }
 function concat(a, b) { const c = new Float32Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; }

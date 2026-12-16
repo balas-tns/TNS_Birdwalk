@@ -1,0 +1,95 @@
+# Builds the TNS Bird Walk Android test app (APK) in the cloud, free on GitHub.
+# Run it from the Actions tab ("Build Android app" > "Run workflow"), or it runs by itself when the Android files change.
+# The app opens the live web app (see capacitor.config.json), so changes to app.js, index.html and so on
+# reach phones without a new APK. A new APK is only needed when the Android files below change.
+name: Build Android app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - capacitor.config.json
+      - android-shell/**
+      - android-res/**
+      - .github/workflows/android.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Capacitor
+        run: npm install --no-audit --no-fund
+
+      - name: Create the Android project
+        run: |
+          npx cap add android
+          python3 android-res/patch_manifest.py android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/res/drawable
+          cp android-res/drawable/*.xml android/app/src/main/res/drawable/
+
+      - name: App icon from icons/icon-512.png
+        run: |
+          RES=android/app/src/main/res
+          rm -rf $RES/mipmap-anydpi-v26
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            n=${d%%:*}; s=${d##*:}
+            mkdir -p $RES/mipmap-$n
+            convert icons/icon-512.png -resize ${s}x${s} $RES/mipmap-$n/ic_launcher.png
+            cp $RES/mipmap-$n/ic_launcher.png $RES/mipmap-$n/ic_launcher_round.png
+            rm -f $RES/mipmap-$n/ic_launcher_foreground.png
+          done
+
+      - name: Sync
+        run: npx cap sync android
+
+      # The same signing key is kept between builds, so a new APK installs over the old one
+      - name: Signing key (kept between builds)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: tns-birdwalk-debug-keystore-v1
+      - name: Make the signing key the first time
+        run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TNS Bird Walk test,O=Tirupati Nature Society,C=IN"
+
+      - name: Build the APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../TNS-Bird-Walk.apk
+
+      - name: Keep the APK with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: TNS-Bird-Walk-apk
+          path: TNS-Bird-Walk.apk
+
+      - name: Publish a download link (Releases)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-test-${{ github.run_number }}
+          name: Android test build ${{ github.run_number }}
+          prerelease: true
+          body: |
+            TNS Bird Walk Android test app. Download TNS-Bird-Walk.apk on an Android phone, open it and allow "Install unknown apps" when asked.
+          files: TNS-Bird-Walk.apk

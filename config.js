@@ -19,9 +19,12 @@ window.TNS_CONFIG = {
   },
 
   // Detection rules
-  minConfidence: 0.5,      // ignore detections below this
-  reviewBelow: 0.7,        // flag detections below this for expert review
-  geoThreshold: 0.03,      // species the geomodel rates below this are flagged as unexpected
+  minConfidence: 0.3,      // ignore detections below this (v26: lowered from 0.5; the location filter removes unlikely species)
+  reviewBelow: 0.5,        // flag detections below this for expert review
+  geoThreshold: 0.02,      // species the location model rates below this are hidden as unlikely here
+
+  // Used for the location filter when the phone has no GPS fix yet and no earlier location
+  defaultLocation: { lat: 13.63, lon: 79.42, name: 'Tirupati' },
 
   // When the model files are missing, show clearly-marked sample results so the
   // app can still be tried end to end. Set to false for the real programme.

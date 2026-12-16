@@ -2,7 +2,7 @@
 {
 'use strict';
 const C = window.TNS_CONFIG;
-const APP_VERSION = 'v25';
+const APP_VERSION = 'v26';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -186,12 +186,12 @@ function startWorker() {
   try { worker = new Worker('worker.js'); } catch (e) { setModel('error', 'This browser cannot run the analysis worker.'); return; }
   worker.onmessage = (e) => {
     const m = e.data;
-    if (m.type === 'ready') { S.labels = m.labels; S.info = m.info; S.geoOk = m.geo; setModel('ready', ''); }
+    if (m.type === 'ready') { S.labels = m.labels; S.info = m.info; S.geoOk = m.geo; S.geoErr = m.geoErr || ''; setModel('ready', ''); }
     else if (m.type === 'error') {
       if (S.model === 'loading') setModel(C.demoIfNoModel ? 'demo' : 'error', m.message);
       else { S.modelMsg = m.message; if (S.walk) S.walk.errors = (S.walk.errors || 0) + 1; }
     }
-    else if (m.type === 'geo') { S.geoAllowed = m.ok ? new Set(m.allowed) : null; if (S.walk) S.walk.geoUsed = !!m.ok; }
+    else if (m.type === 'geo') { S.geoAllowed = m.ok ? new Set(m.allowed) : null; S.geoWhy = m.why || ''; if (S.walk) { S.walk.geoUsed = !!m.ok; S.walk.geoCount = m.ok ? m.allowed.length : 0; if (m.ok) moveUnlikely(S.walk); } }
     else if (m.type === 'window') onWindow(m);
     else if (m.type === 'queue') { if (S.walk) S.walk.pending = m.pendingSeconds; }
     else if (m.type === 'flushed') { if (flushResolve) { flushResolve(); flushResolve = null; } }
@@ -230,7 +230,9 @@ $('#qrBtn').addEventListener('click', () => { drawQr(); $('#qrDlg').showModal();
 $('#qrClose').addEventListener('click', () => $('#qrDlg').close());
 $('#qrDlg').addEventListener('click', (e) => { if (e.target === $('#qrDlg')) $('#qrDlg').close(); });
 document.querySelectorAll('#qrDlg [data-q]').forEach((b) => b.addEventListener('click', () => { qrKind = b.dataset.q; drawQr(); }));
-const INSTALLED = matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || matchMedia('(display-mode: minimal-ui)').matches || navigator.standalone === true || C.allowBrowser === true;
+/* Running inside the TNS Bird Walk Android app (built with Capacitor) */
+const NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+const INSTALLED = NATIVE || matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || matchMedia('(display-mode: minimal-ui)').matches || navigator.standalone === true || C.allowBrowser === true;
 function route() {
   const h = location.hash.slice(1) || 'home';
   if (h.startsWith('place-')) {
@@ -588,19 +590,55 @@ function renderGate() {
 
 /* ---------- walk ---------- */
 let audio = null, geoWatch = null, wakeLock = null, tick = null;
-async function startWalk(prev) {
-  const r = prev ? { id: prev.route, name: prev.routeName } : allRoutes().find((x) => x.id === S.route) || ANYWHERE;
-  let stream;
-  try {
-    const a = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 };
-    if (S.settings.deviceId) a.deviceId = { exact: S.settings.deviceId };
-    stream = await navigator.mediaDevices.getUserMedia({ audio: a });
-    setTimeout(voiceRebind, 1500);
-  } catch (e) {
-    view.insertAdjacentHTML('afterbegin', '<p class="banner err">Microphone permission is needed to listen for birds. Allow it in the browser and try again.</p>');
-    say('mic', [], true);
-    return;
+
+/* ---------- Android app: keep recording with the screen off ----------
+   In the Android app a "foreground service" (the "Recording your walk" notification) tells the phone to keep the
+   microphone and GPS running when the screen is locked or another app is open. Not available in the browser. */
+const FG = () => (NATIVE && window.Capacitor.Plugins && window.Capacitor.Plugins.ForegroundService) || null;
+async function backgroundOn() {
+  const F = FG(); if (!F) return false;
+  try { const p = await F.checkPermissions(); if (p.display !== 'granted') await F.requestPermissions(); } catch (e) {}
+  const opts = { id: 1, title: 'TNS Bird Walk', body: 'Recording your walk. Tap to open.', smallIcon: 'ic_stat_bird', silent: true };
+  for (const serviceType of [136, 128]) {        // microphone + location, else microphone alone (if location is off)
+    try { await F.startForegroundService(Object.assign({ serviceType }, opts)); if (S.walk) S.walk.background = serviceType === 136 ? 'mic+gps' : 'mic'; return true; }
+    catch (e) { if (S.walk) S.walk.backgroundErr = String(e && e.message || e); }
   }
+  return false;
+}
+async function backgroundOff() { const F = FG(); if (!F) return; try { await F.stopForegroundService(); } catch (e) {} }
+
+/* ---------- pocket mode: a black screen that stays on, so the phone keeps recording in a pocket ----------
+   The screen stays awake (a locked screen would stop recording) but shows nothing, which saves battery on most
+   phones, and ignores touches. Press and hold for 1.5 seconds to come back. */
+let pocketTimer = null;
+function pocket(on) {
+  let el = document.getElementById('pocket');
+  if (!on) { if (el) el.remove(); return; }
+  if (el || !S.walk) return;
+  el = document.createElement('div');
+  el.id = 'pocket'; el.setAttribute('role', 'button'); el.tabIndex = 0;
+  el.setAttribute('aria-label', 'Pocket mode. Recording continues. Press and hold to unlock.');
+  el.innerHTML = '<p>Recording<br><span>Press and hold to unlock</span></p><i id="pocketRing"></i>';
+  const start = (e) => { e.preventDefault(); el.classList.add('holding'); pocketTimer = setTimeout(() => { pocket(false); buzz(80); speak('Unlocked.', true); }, 1500); };
+  const stop = () => { el.classList.remove('holding'); clearTimeout(pocketTimer); };
+  el.addEventListener('pointerdown', start); el.addEventListener('pointerup', stop); el.addEventListener('pointercancel', stop); el.addEventListener('pointerleave', stop);
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { pocket(false); } });
+  document.body.appendChild(el); el.focus();
+  keepAwake();
+  speak('Pocket mode. Recording continues. Press and hold the screen to unlock.', true);
+}
+
+/* ---------- microphone: open, wire up, and restart when the phone stops it ----------
+   Phones pause web apps when the screen locks or another app opens. The walk keeps its clock, so the stretch
+   without sound is recorded as a gap, and the microphone is restarted as soon as the app is back in front. */
+let lastAudioAt = 0, recWatch = null, restarting = false;
+async function openMic() {
+  const a = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 };
+  if (S.settings.deviceId) a.deviceId = { exact: S.settings.deviceId };
+  return navigator.mediaDevices.getUserMedia({ audio: a });
+}
+function wireAudio(stream, keep) {
   let ctx;
   try { ctx = new AudioContext({ sampleRate: C.model.sampleRate }); } catch (e) { ctx = new AudioContext(); }
   let src;
@@ -609,6 +647,107 @@ async function startWalk(prev) {
   const proc = ctx.createScriptProcessor(4096, 1, 1);
   const mute = ctx.createGain(); mute.gain.value = 0;
   src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  audio = { ctx, stream, proc, src };
+  proc.onaudioprocess = (ev) => {
+    lastAudioAt = Date.now();
+    const w = S.walk; if (!w || w.paused) return;
+    if (w.stallSince) closeGap(w);
+    const ch = ev.inputBuffer.getChannelData(0);
+    let peak = 0; for (let i = 0; i < ch.length; i += 8) { const v = Math.abs(ch[i]); if (v > peak) peak = v; }
+    w.level.push(Math.min(1, peak * 3)); w.level.shift();
+    if (S.model === 'ready') worker.postMessage({ type: 'audio', data: new Float32Array(ch) });
+    w.sentSec += ch.length / ctx.sampleRate;
+  };
+  if (S.model === 'ready') worker.postMessage({ type: 'start', rate: ctx.sampleRate, keep: !!keep });
+  stream.getAudioTracks().forEach((t) => { t.onended = () => checkRecording(); });
+}
+function closeGap(w) {
+  const from = w.stallSince, to = Date.now(); w.stallSince = null; w.toldMic = false;
+  if (to - from < 8000) return;
+  (w.gaps = w.gaps || []).push({ from, to });
+  const min = Math.max(1, Math.round((to - from) / 60000));
+  buzz([100, 60, 100]);
+  speak(`Recording again. About ${min} ${min === 1 ? 'minute was' : 'minutes were'} not recorded.`, true);
+  announce(`Recording again. About ${min} minutes were not recorded.`);
+  checkpoint(true);
+}
+function closeAudio() {
+  if (!audio) return;
+  try { audio.proc.disconnect(); audio.src.disconnect(); } catch (e) {}
+  try { audio.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+  if (audio.ctx.state !== 'closed') audio.ctx.close().catch(() => {});
+}
+async function restartMic() {
+  const w = S.walk;
+  if (restarting || !w || !w.active || w.paused) return;
+  restarting = true;
+  try {
+    closeAudio();
+    const stream = await openMic();
+    w.anchors.push({ audioSec: w.sentSec, wall: Date.now() });
+    wireAudio(stream, true);
+    w.restarts = (w.restarts || 0) + 1;
+    w.micErr = '';
+  } catch (e) {
+    w.micErr = e && e.name || 'error';
+    if (!w.toldMic) { w.toldMic = true; toast('The microphone could not restart. Tap Pause and then Resume, or close and reopen the app.'); }
+  } finally { restarting = false; }
+}
+async function checkRecording() {
+  const w = S.walk;
+  if (!w || !w.active || w.paused || !audio || document.visibilityState === 'hidden') return;
+  const tr = audio.stream.getAudioTracks()[0];
+  const dead = !tr || tr.readyState === 'ended' || tr.muted;   // ended: stopped; muted: the phone gave the microphone to something else
+  if (!dead && audio.ctx.state !== 'running') { try { await audio.ctx.resume(); } catch (e) {} }
+  const silent = Date.now() - lastAudioAt;
+  if (dead || silent > 6000) {
+    if (!w.stallSince) {
+      w.stallSince = lastAudioAt || Date.now();
+      buzz([300, 150, 300]);
+      speak('Recording stopped. Starting it again.', true);
+    }
+    await restartMic();
+  }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(checkRecording, 300); });
+
+/* ---------- location filter: which species are possible here this week ---------- */
+function sendGeo(pt) {
+  const w = S.walk;
+  if (!w || S.model !== 'ready' || !S.geoOk) return;
+  let p = pt, source = 'gps';
+  if (!p) {
+    const last = store.get('tnsLastFix', null);
+    if (last && Date.now() - last.t < 60 * 86400000) { p = last; source = 'last'; }
+    else if (C.defaultLocation) { p = C.defaultLocation; source = 'default'; }
+  }
+  if (!p) return;
+  w.geoSource = source;
+  worker.postMessage({ type: 'geo', lat: p.lat, lon: p.lon, week: birdWeek(new Date()) });
+}
+function moveUnlikely(w) {                         // a bird the location model rules out is kept aside, not shown
+  if (!S.geoAllowed) return;
+  w.unlikely = w.unlikely || {};
+  for (const k of Object.keys(w.species)) {
+    if (S.geoAllowed.has(+k)) continue;
+    const s = w.species[k], u = w.unlikely[k] || (w.unlikely[k] = { sci: s.sci, common: s.common, count: 0, best: 0 });
+    u.count += s.count; u.best = Math.max(u.best, s.best);
+    delete w.species[k];
+  }
+  w.detections = w.detections.filter((d) => S.geoAllowed.has(d.i));
+}
+
+async function startWalk(prev) {
+  const r = prev ? { id: prev.route, name: prev.routeName } : allRoutes().find((x) => x.id === S.route) || ANYWHERE;
+  let stream;
+  try {
+    stream = await openMic();
+    setTimeout(voiceRebind, 1500);
+  } catch (e) {
+    view.insertAdjacentHTML('afterbegin', '<p class="banner err">Microphone permission is needed to listen for birds. Allow it in the browser and try again.</p>');
+    say('mic', [], true);
+    return;
+  }
   const now = Date.now();
   if (prev) {                                // carry on a walk that was saved before a refresh or crash
     prev.species = prev.species || {};
@@ -625,22 +764,17 @@ async function startWalk(prev) {
     pausedMs: 0, pausedAt: null, pending: 0, geoUsed: false, geoSent: false, errors: 0
   };
   }
-  audio = { ctx, stream, proc, src };
-  proc.onaudioprocess = (ev) => {
-    const w = S.walk; if (!w || w.paused) return;
-    const ch = ev.inputBuffer.getChannelData(0);
-    let peak = 0; for (let i = 0; i < ch.length; i += 8) { const v = Math.abs(ch[i]); if (v > peak) peak = v; }
-    w.level.push(Math.min(1, peak * 3)); w.level.shift();
-    if (S.model === 'ready') worker.postMessage({ type: 'audio', data: new Float32Array(ch) });
-    w.sentSec += ch.length / ctx.sampleRate;
-  };
-  if (S.model === 'ready') worker.postMessage({ type: 'start', rate: ctx.sampleRate });
+  wireAudio(stream, false);
+  lastAudioAt = Date.now();
+  clearInterval(recWatch); recWatch = setInterval(checkRecording, 3000);
+  sendGeo(null);                                   // location filter from the start: last known place, else the TNS default
+  backgroundOn();
   if ('geolocation' in navigator) {
     geoWatch = navigator.geolocation.watchPosition((p) => {
       const w = S.walk; if (!w || w.paused) return;
       const pt = { t: Date.now(), lat: +p.coords.latitude.toFixed(6), lon: +p.coords.longitude.toFixed(6), acc: Math.round(p.coords.accuracy) };
       w.track.push(pt);
-      if (!w.geoSent && S.model === 'ready' && S.geoOk && pt.acc < 200) { w.geoSent = true; worker.postMessage({ type: 'geo', lat: pt.lat, lon: pt.lon, week: birdWeek(new Date()) }); }
+      if (pt.acc < 200) { store.set('tnsLastFix', { lat: pt.lat, lon: pt.lon, t: pt.t }); if (w.geoSource !== 'gps') sendGeo(pt); }
     }, () => {}, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
   }
   await keepAwake();
@@ -675,11 +809,16 @@ function locate(t, track) {
 function onWindow(m) {
   const w = S.walk; if (!w) return;
   w.windows++;
-  if (m.human) { w.humanWindows++; return; }
+  if (m.human) w.humanWindows++;                 // voices: birds in the same stretch still count; no sound clip is kept
   const t = audioToWall(m.startSec), loc = locate(t, w.track);
   m.dets.forEach((d, k) => {
     if (d.score < S.settings.minConfidence) return;
     const L = S.labels[d.i]; if (!L) return;
+    if (S.geoAllowed && !S.geoAllowed.has(d.i)) {   // not found around here at this time of year: set aside, never announced
+      w.unlikely = w.unlikely || {};
+      const u = w.unlikely[d.i] || (w.unlikely[d.i] = { sci: L.sci, common: L.common, count: 0, best: 0 });
+      u.count++; u.best = Math.max(u.best, d.score); return;
+    }
     w.detections.push({ i: d.i, score: +d.score.toFixed(3), t: Math.round(t), lat: loc.lat, lon: loc.lon, acc: loc.acc, est: loc.est });
     if (!w.species[d.i]) { newBird(L, d.score); lastCheckpoint = 0; if (w.marks) w.marks.push({ i: w.sono.length - 1, name: L.common }); }
     else if (S.settings.repeat && Date.now() - (w.species[d.i].said || 0) > 300000) { w.species[d.i].said = Date.now(); newBird(L, d.score); }
@@ -863,12 +1002,14 @@ function renderWalk() {
         </div>
         <span class="pillst gps" id="gpsTxt" aria-hidden="true">Finding location…</span>
       </div>
+      <button class="vcbtn round fab left" id="pocketBtn" aria-label="Pocket mode: black screen, keeps recording">${ICON.moon}</button>
       ${VOICE.ok ? `<button class="vcbtn round fab${S.settings.voiceCmd ? ' on' : ''}" id="vcWalk" aria-pressed="${!!S.settings.voiceCmd}" aria-label="${S.settings.voiceCmd ? 'Voice commands are on. Say stop walk to finish.' : 'Turn on voice commands'}">${ICON.mic}</button>` : ''}
     </div>
     <section class="wsheet">
       <div class="wstats"><div><b id="wTime">00:00</b><span>Time</span></div><div><b id="wDist">0.0 km</b><span>Distance</span></div><div><b id="wSp">0</b><span>Birds</span></div></div>
       <button class="lastbird" id="lastBird" aria-label="Show the species list"><span class="av" id="lbIcon"><span class="bars" id="lbBars"></span></span><span class="lbt"><b id="lbName">Listening…</b><small id="lbWhen">${w.routeName && w.routeName !== ANYWHERE.name ? esc(w.routeName) : 'Each new bird appears here'}</small></span>${CHEV}</button>
       ${S.settings.voiceCmd ? `<p class="vcline" id="vcStat" aria-hidden="true">${esc(voiceStatusText())}</p>` : ''}
+      <p class="wnote hide" id="wNote" role="status"></p>
       <div class="wctrl" id="walkBtns">
         <button class="rbtn" id="pause" aria-label="${w.paused ? 'Resume' : 'Pause'}">${w.paused ? ICON.play : ICON.pause}<span class="sr" id="pauseLbl">${w.paused ? 'Resume' : 'Pause'}</span></button>
         <button class="btn stopbtn" id="finish">${ICON.stopSm} Stop walk</button>
@@ -877,6 +1018,7 @@ function renderWalk() {
     </section>`;
   $('#say').addEventListener('click', () => { announce(walkStatus(false), true); speak(walkStatus(true)); lastSpoken = Date.now(); });
   $('#pause').addEventListener('click', togglePause);
+  $('#pocketBtn').addEventListener('click', () => pocket(true));
   const pick = (t) => { walkTab = t; $('#tabMap').setAttribute('aria-selected', t === 'map'); $('#tabSp').setAttribute('aria-selected', t === 'sp');
     $('#paneMap').classList.toggle('hide', t !== 'map'); $('#paneSp').classList.toggle('hide', t !== 'sp'); updateWalk(); };
   const vw = $('#vcWalk'); if (vw) vw.addEventListener('click', () => setVoiceCmd(!S.settings.voiceCmd));
@@ -892,9 +1034,21 @@ function updateWalk() {
   $('#wDist').textContent = km(w.track).toFixed(1) + ' km';
   const all = Object.values(w.species).sort((a, b) => b.t - a.t);
   $('#wSp').textContent = all.length;
-  $('#live').className = 'pillst' + (w.paused ? ' off' : ''); $('#liveTxt').textContent = w.paused ? 'Paused' : 'Recording';
+  const stalled = !!w.stallSince;
+  $('#live').className = 'pillst' + (w.paused ? ' off' : stalled ? ' wait' : ''); $('#liveTxt').textContent = w.paused ? 'Paused' : stalled ? 'Not recording' : 'Recording';
   const last = w.track[w.track.length - 1];
-  const g = $('#gpsTxt'); g.textContent = last ? 'Location on' : 'Finding location…'; g.classList.toggle('wait', !last);
+  const g = $('#gpsTxt'); g.textContent = last ? 'Location on' : 'No GPS yet'; g.classList.toggle('wait', !last);
+  const note = $('#wNote');
+  if (note) {
+    const gapMin = Math.round((w.gaps || []).reduce((n, x) => n + x.to - x.from, 0) / 60000);
+    const hidden = Object.keys(w.unlikely || {}).length;
+    const msg = stalled ? 'Not recording: keep the app open with the screen on, or use pocket mode.'
+      : !w.geoUsed && S.model === 'ready' ? 'Local-birds filter is off, so birds from other regions may show.'
+      : gapMin ? `${gapMin} min not recorded (screen locked or another app open). Use pocket mode to keep recording.`
+      : w.geoSource && w.geoSource !== 'gps' ? `Local birds for ${w.geoSource === 'default' ? C.defaultLocation.name || 'the TNS area' : 'your last location'} until GPS is found${hidden ? `; ${hidden} unlikely ${hidden === 1 ? 'species' : 'species'} hidden` : ''}.`
+      : '';
+    note.textContent = msg; note.classList.toggle('hide', !msg); note.classList.toggle('bad', stalled);
+  }
   if (!w.sono) { w.sono = new Array(90).fill(0); w.marks = []; w.sonoN = 0; }
   if (!w.paused) { w.sono.push(Math.max(...w.level)); w.sono.shift(); w.sonoN++; w.marks = w.marks.map((k) => ({ i: k.i - 1, name: k.name })).filter((k) => k.i >= 0); }
   $('#tabSpN').textContent = all.length;
@@ -926,6 +1080,7 @@ const ICON = {
   play: '<svg width="28" height="28" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>',
   stop: '<svg width="36" height="36" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
   stopSm: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  moon: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>',
   back: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>',
   route: '<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H14a3 3 0 0 0 0-6h-4a3 3 0 0 1 0-6h5.5"/></svg>',
   say: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/></svg>'
@@ -944,7 +1099,7 @@ function stopPressed() {
 function togglePause() {
   const w = S.walk; if (!w) return;
   if (!w.paused) { w.paused = true; w.pausedAt = Date.now(); audio.ctx.suspend(); }
-  else { w.pausedMs += Date.now() - w.pausedAt; w.paused = false; w.anchors.push({ audioSec: w.sentSec, wall: Date.now() }); audio.ctx.resume(); }
+  else { w.pausedMs += Date.now() - w.pausedAt; w.paused = false; w.anchors.push({ audioSec: w.sentSec, wall: Date.now() }); lastAudioAt = Date.now(); audio.ctx.resume(); }
   const pb = $('#pause'); pb.innerHTML = w.paused ? ICON.play : ICON.pause; pb.setAttribute('aria-label', w.paused ? 'Resume' : 'Pause');
   const pl = $('#pauseLbl'); if (pl) pl.textContent = w.paused ? 'Resume' : 'Pause'; updateWalk();
   buzz(w.paused ? 200 : [100, 60, 100]);
@@ -954,13 +1109,17 @@ function togglePause() {
 async function finishWalk() {
   const w = S.walk; if (!w) return;
   if (w.paused) togglePause();
+  clearInterval(recWatch);
+  backgroundOff();
+  if (w.stallSince) { (w.gaps = w.gaps || []).push({ from: w.stallSince, to: Date.now() }); w.stallSince = null; }
   w.active = false; w.end = Date.now();
   clearInterval(tick);
+  pocket(false);
   try { const dl = $('#endDlg'); if (dl.open) dl.close(); } catch (e) {}
   view.classList.remove('fit', 't1', 't2', 't3');
   view.innerHTML = `<div class="saving" role="status"><svg width="64" height="64" viewBox="0 0 64 64" fill="none" aria-hidden="true"><circle cx="32" cy="32" r="26" stroke="var(--mist)" stroke-width="6"/><path class="spin" d="M32 6a26 26 0 0 1 26 26" stroke="var(--forest)" stroke-width="6" stroke-linecap="round"/></svg><h1>Saving your walk…</h1><div class="prog"><i id="finBar" style="width:10%"></i></div><p class="muted">Checking the last few seconds of sound.</p></div>`;
   say('finishing', []);
-  try { audio.proc.disconnect(); audio.src.disconnect(); audio.stream.getTracks().forEach((t) => t.stop()); audio.ctx.close(); } catch (e) {}
+  closeAudio();
   if (geoWatch != null) navigator.geolocation.clearWatch(geoWatch);
   try { if (wakeLock) await wakeLock.release(); } catch (e) {}
   if (S.model === 'ready') {
@@ -971,6 +1130,7 @@ async function finishWalk() {
     flushResolve = null;
     clearInterval(bar);
   } else if (w.demo) addDemo(w);
+  moveUnlikely(w);
   saveWalk(w); clearCheckpoint();
   S.lastWalk = w; S.walk = null; S.resFrom = 'home';
   go('results-' + w.id);
@@ -1001,7 +1161,9 @@ function summarise(w) {
   const step = Math.max(1, Math.ceil(w.track.length / 600));
   return {
     id: w.id, route: w.route, routeName: w.routeName, start: w.start, end: w.end, demo: w.demo, model: w.model,
-    walker: (w.walker != null ? w.walker : S.settings.name) || null, km: +km(w.track).toFixed(2), humanWindowsRemoved: w.humanWindows, geoFilter: w.geoUsed,
+    walker: (w.walker != null ? w.walker : S.settings.name) || null, km: +km(w.track).toFixed(2), humanWindowsRemoved: w.humanWindows, geoFilter: !!w.geoUsed, geoSource: w.geoSource || null, background: w.background || (NATIVE ? 'failed' : 'web'),
+    gaps: (w.gaps || []).map((g) => ({ from: g.from, to: g.to })), gapMinutes: Math.round((w.gaps || []).reduce((n, g) => n + g.to - g.from, 0) / 60000),
+    unlikely: Object.values(w.unlikely || {}).sort((a, b) => b.best - a.best).map((u) => ({ sci: u.sci, common: u.common, count: u.count, best: +u.best.toFixed(3) })),
     species: Object.values(w.species).sort((a, b) => b.count - a.count).map((s) => ({
       sci: s.sci, common: s.common, group: s.group, count: s.count, best: +s.best.toFixed(3), review: reviewFlag(s, S.geoAllowed),
       firstHeard: Math.round(s.t), lat: s.lat, lon: s.lon, estimated: s.est
@@ -1058,7 +1220,9 @@ function renderResults(id) {
       ${n ? list.map((s) => `<button class="brow" data-sci="${esc(s.sci)}" aria-label="${esc(nm(s))}, ${conf(s).word}, ${s.count} ${s.count === 1 ? 'call' : 'calls'}. Open details.">
         <span class="av">${BIRD_ICON}</span><span class="lbt"><b>${gdot(s.group)}${esc(nm(s))}</b><small>${chip(s)} ${s.firstHeard ? esc(clock(s.firstHeard)) : ''}${s.count > 1 ? ', ' + s.count + ' calls' : ''}</small></span>${CHEV}</button>`).join('')
       : '<p class="empty">No birds heard on this walk.</p>'}
+      ${w.unlikely && w.unlikely.length ? `<p class="muted hiddenlist">Hidden as unlikely here this season: ${w.unlikely.map((u) => esc(u.common)).join(', ')}.</p>` : ''}
     </div>
+    ${w.gapMinutes ? `<p class="wnote">${w.gapMinutes} min of this walk ${w.gapMinutes === 1 ? 'was' : 'were'} not recorded (screen locked or another app open).</p>` : ''}
     <div class="resfoot noprint">
       ${w.submitted ? `<p class="okline">Sent to TNS on ${esc(new Date(w.submitted).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }))}.</p>` + (!w.clipsDone && !w.demo && S.settings.sendClips ? '<button class="linkish" id="resendClips">Send the sound clips now</button>' : '') : ''}
       ${canSend ? `<div class="fields2">
@@ -1344,7 +1508,7 @@ async function renderMore(page) {
   sel.addEventListener('change', () => { S.settings.deviceId = sel.value; store.set('tnsSettings', S.settings); });
 }
 function modelText() {
-  if (S.model === 'ready') return `BirdNET+ V3.0 loaded: ${S.labels.length} species classes, ${S.info.sampleRate / 1000} kHz audio in ${S.info.windowSamples / S.info.sampleRate}-second chunks. Location filter (geomodel): ${S.geoOk ? 'on' : 'off'}.`;
+  if (S.model === 'ready') return `BirdNET+ V3.0 loaded: ${S.labels.length} species classes, ${S.info.sampleRate / 1000} kHz audio in ${S.info.windowSamples / S.info.sampleRate}-second chunks. Location filter (geomodel): ${S.geoOk ? 'on' : 'off' + (S.geoErr ? ' (' + S.geoErr + ')' : '')}${S.geoAllowed ? ', ' + S.geoAllowed.size + ' species possible here' : ''}.`;
   if (S.model === 'demo') return 'Demo mode. ' + S.modelMsg + ' Put the BirdNET+ V3.0 files in the model folder (see README).';
   if (S.model === 'error') return S.modelMsg;
   return 'Loading…';
@@ -1353,6 +1517,8 @@ function modelText() {
 /* ---------- start ---------- */
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 applyDisplay();
+/* v26: phones that kept the old 50% default move to the new, lower default (the location filter now removes the false ones) */
+if (!S.settings.v26) { if (S.settings.minConfidence === 0.5) S.settings.minConfidence = C.minConfidence; S.settings.v26 = true; store.set('tnsSettings', S.settings); }
 if (!INSTALLED) {
   /* QR codes for spoken mode or a place still work: their settings are saved now and used once the app is installed */
   const gh = location.hash.slice(1);
