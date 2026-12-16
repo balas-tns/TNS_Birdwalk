@@ -2,7 +2,7 @@
 {
 'use strict';
 const C = window.TNS_CONFIG;
-const APP_VERSION = 'v26';
+const APP_VERSION = 'v27';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -191,6 +191,7 @@ function startWorker() {
       if (S.model === 'loading') setModel(C.demoIfNoModel ? 'demo' : 'error', m.message);
       else { S.modelMsg = m.message; if (S.walk) S.walk.errors = (S.walk.errors || 0) + 1; }
     }
+    else if (m.type === 'progress') { S.dl = m.pct; const b = $('#modelBadge'); if (b && S.model === 'loading') b.textContent = 'Downloading bird model ' + m.pct + '%'; const l = document.querySelector('.miclbl'); if (l && S.model === 'loading') l.textContent = 'Downloading the bird model, ' + m.pct + '%'; }
     else if (m.type === 'geo') { S.geoAllowed = m.ok ? new Set(m.allowed) : null; S.geoWhy = m.why || ''; if (S.walk) { S.walk.geoUsed = !!m.ok; S.walk.geoCount = m.ok ? m.allowed.length : 0; if (m.ok) moveUnlikely(S.walk); } }
     else if (m.type === 'window') onWindow(m);
     else if (m.type === 'queue') { if (S.walk) S.walk.pending = m.pendingSeconds; }
@@ -450,9 +451,9 @@ function renderHome() {
   if (!S.route && allRoutes().length === 1) S.route = ANYWHERE.id;      // only Walk anywhere: pick it for the walker
   const total = S.walks.length, species = new Set();
   S.walks.forEach((w) => w.species.forEach((s) => species.add(s.sci)));
-  const notice = S.model === 'demo'
-    ? `<p class="banner">Demo mode: the BirdNET+ V3.0 files aren't on the server yet, so results will be sample data. GPS and the walk timer are real.</p>`
-    : S.model === 'error' ? `<p class="banner err">The bird sound model could not load. ${esc(S.modelMsg)}</p>` : '';
+  const notice = (S.model === 'demo' || S.model === 'error')
+    ? `<div class="banner err"><p>The bird model didn't load, so walks now give sample birds only. ${esc(S.modelMsg)}</p><button class="retry" id="retryModel">Try again</button></div>`
+    : '';
   const R = S.recover;
   const recCard = R ? `<section class="recover" role="region" aria-label="Unfinished walk">
       <b>Your walk was interrupted</b>
@@ -485,13 +486,14 @@ function renderHome() {
     </div>
     <div class="mic">
       <button class="micbtn" id="start" aria-label="Start walk" ${S.route && S.model !== 'loading' && S.model !== 'error' ? '' : 'disabled'}><svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"/></svg></button>
-      <p class="miclbl" aria-hidden="true">${S.model === 'loading' ? 'Loading the bird model…' : S.model === 'error' ? 'The bird model could not load' : S.route ? 'Tap to start the walk' : 'Pick a place above'}</p>
+      <p class="miclbl" aria-hidden="true">${S.model === 'loading' ? (S.dl != null ? 'Downloading the bird model, ' + S.dl + '%' : 'Loading the bird model…') : S.model === 'error' ? 'The bird model could not load' : S.route ? 'Tap to start the walk' : 'Pick a place above'}</p>
     </div>
     ${VOICE.ok ? `<button class="vcbtn${S.settings.voiceCmd ? ' on' : ''}" id="vcHome" aria-pressed="${!!S.settings.voiceCmd}">${ICON.mic}${S.settings.voiceCmd ? 'Listening for “Start walk”' : 'Turn on voice commands'}</button>` : ''}${S.settings.voiceCmd ? `<p class="muted vcline" id="vcStat" aria-hidden="true">${esc(voiceStatusText())}</p>` : ''}
     ${permNeeded() ? permHtml() : `<p class="tip">${S.settings.voice ? 'Spoken mode is on. Keep the phone in a shirt pocket or on a lanyard with the microphone facing out. It will tell you each new bird. Double-tap Say status at any time.' : 'Best between 6:00 and 8:30 am. Hold the phone out of your pocket, walk slowly, and stop for a minute every 200 m.'}</p>`}
     ${S.settings.voice ? '' : '<button class="linkish" id="a11yOn">Turn on spoken mode for blind and low-vision walkers</button>'}
 `;
   const pm = $('#perm'); if (pm) pm.addEventListener('click', askPermissions);
+  const rm = $('#retryModel'); if (rm) rm.addEventListener('click', retryModel);
   view.querySelectorAll('[data-route]').forEach((b) => b.addEventListener('click', () => {
     S.route = b.dataset.route;
     const picked = allRoutes().find((x) => x.id === S.route);
@@ -1509,9 +1511,14 @@ async function renderMore(page) {
 }
 function modelText() {
   if (S.model === 'ready') return `BirdNET+ V3.0 loaded: ${S.labels.length} species classes, ${S.info.sampleRate / 1000} kHz audio in ${S.info.windowSamples / S.info.sampleRate}-second chunks. Location filter (geomodel): ${S.geoOk ? 'on' : 'off' + (S.geoErr ? ' (' + S.geoErr + ')' : '')}${S.geoAllowed ? ', ' + S.geoAllowed.size + ' species possible here' : ''}.`;
-  if (S.model === 'demo') return 'Demo mode. ' + S.modelMsg + ' Put the BirdNET+ V3.0 files in the model folder (see README).';
+  if (S.model === 'demo') return 'Not loaded, walks give sample birds. ' + S.modelMsg;
   if (S.model === 'error') return S.modelMsg;
-  return 'Loading…';
+  return S.dl != null ? 'Downloading, ' + S.dl + '%' : 'Loading…';
+}
+function retryModel() {
+  S.dl = null; setModel('loading', '');
+  if (worker) worker.postMessage({ type: 'init', config: C });   // same worker: pieces already downloaded are kept
+  else startWorker();
 }
 
 /* ---------- start ---------- */

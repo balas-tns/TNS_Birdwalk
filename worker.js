@@ -25,8 +25,22 @@ self.onmessage = async (e) => {
   }
 };
 
+let step = 'engine';
 async function init(config) {
   cfg = config;
+  try { await init2(config); }
+  catch (err) { throw new Error(why(err)); }
+}
+/* Turn a browser error into words a walker can act on. */
+function why(err) {
+  const m = String(err && err.message || err);
+  const net = /failed to fetch|network|load failed|importScripts|aborted/i.test(m);
+  if (step === 'engine') return 'Could not download the analysis engine. Check the internet connection and tap Try again.';
+  if (net) return 'The bird model download stopped part way (' + m + '). Connect to Wi-Fi and tap Try again. It continues where it stopped.';
+  if (/memory|allocation|RangeError/i.test(m)) return 'This phone ran out of memory while loading the bird model (' + m + '). Close other apps and tap Try again.';
+  return m;
+}
+async function init2(config) {
   SR = cfg.model.sampleRate || 32000;
   N = Math.round(SR * (cfg.model.windowSeconds || 3));
   importScripts(ORT_BASE + 'ort.min.js');
@@ -34,8 +48,10 @@ async function init(config) {
   ort.env.wasm.numThreads = 1;   // threads need special server headers; 1 works everywhere
 
   const txt = await (await mustFetch(cfg.model.labelsUrl)).text();
+  step = 'model';
   labels = parseLabels(txt, cfg.model);
-  const buf = await fetchModel(cfg.model.audioModelUrl);
+  const buf = await fetchModel(cfg.model.audioModelUrl, true);
+  step = 'start';
   session = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'], graphOptimizationLevel: 'all' });
 
   let geo = false;
@@ -56,11 +72,22 @@ async function init(config) {
    Parts let the ~70 MB audio model live on hosts that limit file size (Cloudflare Pages allows 25 MB per file).
    If model/audio.onnx is missing, the parts model/audio.onnx.001, .002, … are used automatically,
    so splitting the model needs no change to config.js. */
-async function fetchModel(url) {
+const MODEL_CACHE = 'tns-model-v1';           // same name as in sw.js
+const CHUNK = 4 * 1024 * 1024;                 // download in 4 MB pieces so a dropped connection loses one piece, not the whole file
+const done = {};                               // pieces already downloaded in this session, kept across Try again
+async function fetchModel(url, report) {
   let list = url;
   if (!Array.isArray(url)) {
+    const abs = new URL(url, self.location.href).href;
+    let cache = null;
+    try { cache = await caches.open(MODEL_CACHE); const hit = await cache.match(abs); if (hit) return hit.arrayBuffer(); } catch (e) { cache = null; }
+    const buf = await ranged(abs, report);
+    if (buf) {
+      if (cache) { try { await cache.put(abs, new Response(buf, { headers: { 'content-type': 'application/octet-stream' } })); } catch (e) { /* storage full: still works, downloads again next time */ } }
+      return buf;
+    }
     const isFile = (r) => r.ok && !/text\/html/.test(r.headers.get('content-type') || '');   // some hosts answer a missing file with the app page
-    const whole = await fetch(url);
+    const whole = await retry(() => fetch(url));
     if (isFile(whole)) return whole.arrayBuffer();
     list = [];
     for (let i = 1; i < 100; i++) {
@@ -81,8 +108,45 @@ function join(parts) {
   let o = 0; for (const p of parts) { out.set(p, o); o += p.length; }
   return out.buffer;
 }
+/* Download in pieces with retries. Returns null if the server can't send pieces (then the plain download is used). */
+async function ranged(url, report) {
+  let total = 0;
+  try {
+    const probe = await retry(() => fetch(url, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' }));
+    const cr = probe.headers.get('content-range') || '';
+    if (probe.status !== 206 || !/\/(\d+)/.test(cr)) return null;
+    total = +cr.match(/\/(\d+)/)[1];
+  } catch (e) { throw e; }
+  const key = url + '#' + total;
+  const parts = done[key] || (done[key] = []);
+  const out = new Uint8Array(total);
+  let got = 0;
+  for (let i = 0, start = 0; start < total; i++, start += CHUNK) {
+    const end = Math.min(total, start + CHUNK) - 1;
+    if (!parts[i]) {
+      parts[i] = await retry(async () => {
+        const r = await fetch(url, { headers: { Range: 'bytes=' + start + '-' + end }, cache: 'no-store' });
+        if (r.status !== 206) throw new Error('Server answered ' + r.status);
+        const b = new Uint8Array(await r.arrayBuffer());
+        if (b.length !== end - start + 1) throw new Error('Short piece');
+        return b;
+      });
+    }
+    out.set(parts[i], start); got += parts[i].length;
+    if (report) self.postMessage({ type: 'progress', pct: Math.round(got / total * 100) });
+  }
+  delete done[key];
+  return out.buffer;
+}
+async function retry(fn) {
+  let last;
+  for (let t = 0; t < 5; t++) {
+    try { return await fn(); } catch (e) { last = e; await new Promise((r) => setTimeout(r, 1000 * 2 ** t)); }
+  }
+  throw last;
+}
 async function mustFetch(url) {
-  const r = await fetch(url);
+  const r = await retry(() => fetch(url));
   if (!r.ok) throw new Error('Could not load ' + url + ' (' + r.status + ')');
   return r;
 }

@@ -2,7 +2,7 @@
    App files: fetched fresh whenever the phone is online, so walkers get updates automatically.
    Model files: downloaded once and kept. Change MODEL_CACHE only when you upload a new model,
    because every phone then downloads the ~75 MB model again. */
-const VERSION = 'tns-birdwalk-v26';
+const VERSION = 'tns-birdwalk-v27';
 const MODEL_CACHE = 'tns-model-v1';
 const SHELL = ['./', 'index.html', 'app.js', 'worker.js', 'config.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'names/te.csv', 'names/hi.csv', 'names/ta.csv'];
 
@@ -16,6 +16,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const req = e.request;
   if (req.method !== 'GET') return;
+  if (req.headers.has('range')) return;   // the model is downloaded in pieces; let those go straight to the network
   const url = new URL(req.url);
   const isModel = url.origin === location.origin && url.pathname.includes('/model/');
   const isCdn = /cdn\.jsdelivr\.net|cdnjs\.cloudflare\.com|fonts\.(googleapis|gstatic)\.com/.test(url.host);
