@@ -2,7 +2,7 @@
 {
 'use strict';
 const C = window.TNS_CONFIG;
-const APP_VERSION = 'v27';
+const APP_VERSION = 'v28';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -16,7 +16,7 @@ const S = {
   model: 'loading',           // loading | ready | demo | error
   modelMsg: '', info: null, labels: [], geoOk: false, geoAllowed: null,
   route: null, walk: null, lastWalk: null, deferredInstall: null, walkName: '',
-  settings: Object.assign({ name: '', deviceId: '', minConfidence: C.minConfidence, voice: false, buzz: false, big: false, hc: false, every: 10, repeat: false, lang: 'en-IN', sendClips: true, theme: 'forest', voiceCmd: false }, store.get('tnsSettings', {})),
+  settings: Object.assign({ name: '', deviceId: '', minConfidence: C.minConfidence, voice: false, buzz: false, big: false, hc: false, every: 10, repeat: false, lang: 'en-IN', sendClips: true, clipsWifi: false, theme: 'forest', voiceCmd: false }, store.get('tnsSettings', {})),
   walks: store.get('tnsWalks', []),
   places: store.get('tnsPlaces', [])        // places added on this phone or scanned from a place QR code
 };
@@ -884,9 +884,10 @@ async function pruneClips() {                         // keep the phone's storag
 }
 const toBase64 = (blob) => new Promise((res, rej) => { const f = new FileReader(); f.onload = () => res(String(f.result).split(',')[1]); f.onerror = () => rej(f.error); f.readAsDataURL(blob); });
 let uploading = false;
-async function uploadClips(w, progress) {             // after the walk itself is saved in the Sheet
+async function uploadClips(w, progress, now) {   // now: the walker tapped Send, so ignore Wi-Fi only             // after the walk itself is saved in the Sheet
   if (!C.uploadUrl || w.demo || !S.settings.sendClips) return { sent: 0, total: 0 };
   const rows = (await walkClips(w.id)).filter((r) => !r.sent);
+  if (rows.length && !now && S.settings.clipsWifi && !onWifi()) return { sent: 0, total: rows.length, error: 'waiting for Wi-Fi', wifi: true };
   let sent = 0;
   for (const r of rows) {
     if (progress) progress(sent, rows.length);
@@ -905,6 +906,12 @@ async function uploadClips(w, progress) {             // after the walk itself i
   w.clipsDone = true; store.set('tnsWalks', S.walks);
   return { sent, total: rows.length };
 }
+function onWifi() {                                  // unknown connection type (iPhone, some browsers): treat as Wi-Fi
+  const c = navigator.connection; const t = c && c.type;
+  return !t || t === 'wifi' || t === 'ethernet' || t === 'unknown';
+}
+if (navigator.connection && navigator.connection.addEventListener) navigator.connection.addEventListener('change', () => setTimeout(retryClips, 3000));
+window.addEventListener('online', () => setTimeout(retryClips, 3000));
 async function retryClips() {                         // walks submitted earlier whose clips did not all go
   if (uploading || !C.uploadUrl || !navigator.onLine || !S.settings.sendClips) return;
   uploading = true;
@@ -1159,6 +1166,26 @@ function reviewFlag(sp, geoAllowed) {
   if (sp.best < C.reviewBelow) return true;
   return !!(geoAllowed && typeof sp.i === 'number' && !geoAllowed.has(sp.i));
 }
+/* Every call keeps its own time and place, but a bird calling nonstop makes a row every 3 seconds.
+   Birds with few calls (often the rare ones) keep every call; the rest keep their best call in each minute.
+   If a walk is still over the Sheet's 3,000-row limit, the step widens (2, 3, 5 … minutes) so the whole walk stays covered. */
+const MAX_DET_ROWS = 3000, KEEP_ALL_BELOW = 30;
+function thinDetections(w) {
+  const all = w.detections || [], per = {};
+  all.forEach((d) => { per[d.i] = (per[d.i] || 0) + 1; });
+  for (const mins of [1, 2, 3, 5, 10, 15, 30, 60]) {
+    const best = new Map(), keep = [];
+    all.forEach((d) => {
+      if (per[d.i] < KEEP_ALL_BELOW) { keep.push(d); return; }
+      const k = d.i + '|' + Math.floor(d.t / (mins * 60000)), b = best.get(k);
+      if (!b || d.score > b.score) best.set(k, d);
+    });
+    const out = keep.concat([...best.values()]).sort((a, b) => a.t - b.t);
+    if (out.length <= MAX_DET_ROWS) return out;
+  }
+  const out = all.slice().sort((a, b) => a.t - b.t), step = out.length / MAX_DET_ROWS;   // last resort: even spread
+  return Array.from({ length: MAX_DET_ROWS }, (_, n) => out[Math.floor(n * step)]);
+}
 function summarise(w) {
   const step = Math.max(1, Math.ceil(w.track.length / 600));
   return {
@@ -1170,7 +1197,7 @@ function summarise(w) {
       sci: s.sci, common: s.common, group: s.group, count: s.count, best: +s.best.toFixed(3), review: reviewFlag(s, S.geoAllowed),
       firstHeard: Math.round(s.t), lat: s.lat, lon: s.lon, estimated: s.est
     })),
-    detections: w.detections.slice(0, 3000).map((d) => {
+    detections: thinDetections(w).map((d) => {
       const s = w.species[d.i];
       return { sci: s ? s.sci : '', common: s ? s.common : '', score: d.score, t: d.t, lat: d.lat, lon: d.lon, acc: d.acc, estimated: d.est };
     }),
@@ -1202,6 +1229,7 @@ async function sendWalk(w, progress) {
       uploading = true;
       const c = await uploadClips(w, progress);
       uploading = false;
+      if (c.wifi) return { ok: true, msg: `Sent to TNS. The ${c.total} sound clips will go when the phone is on Wi-Fi.` };
       if (c.error) return { ok: true, msg: `Sent to TNS. ${c.sent} of ${c.total} sound clips sent; the rest will be tried again later.` };
     }
     return { ok: true, msg: j.duplicate ? 'Already sent to TNS.' : 'Sent to TNS. Thank you!' };
@@ -1257,7 +1285,7 @@ function renderResults(id) {
   const rc = $('#resendClips');
   if (rc) rc.addEventListener('click', async () => {
     rc.disabled = true;
-    const r = await uploadClips(w, (k, t) => { rc.textContent = `Sending sound clips ${k + 1} of ${t}…`; });
+    const r = await uploadClips(w, (k, t) => { rc.textContent = `Sending sound clips ${k + 1} of ${t}…`; }, true);
     rc.textContent = r.error ? `${r.sent} of ${r.total} clips sent: ${r.error}. Tap to try again.` : 'Sound clips sent to TNS.'; rc.disabled = !r.error;
     announce(rc.textContent);
   });
@@ -1427,7 +1455,8 @@ async function renderMore(page) {
     </div>
     <div class="pfpage${on('profile-walks')}">
     <div class="group noprint">
-      <label class="toggle"><input type="checkbox" id="sClips" ${S.settings.sendClips ? 'checked' : ''}><span>Send sound clips to TNS<small>One 3-second clip per bird, so experts can check it. About 2 MB per walk. Human voices are never included.</small></span></label>
+      <label class="toggle"><input type="checkbox" id="sClips" ${S.settings.sendClips ? 'checked' : ''}><span>Send sound clips to TNS<small>One 3-second clip per bird, so experts can check it. About 0.2 MB per bird, 2 to 6 MB per walk. Human voices are never included.</small></span></label>
+      <label class="toggle"><input type="checkbox" id="sClipsWifi" ${S.settings.clipsWifi ? 'checked' : ''}><span>Send clips on Wi-Fi only<small>Saves mobile data. The bird list still goes right away; the clips wait for Wi-Fi.</small></span></label>
       <label class="f">Microphone<select id="mic"><option value="">Phone's built-in mic</option></select></label>
       <label class="f"><span>Minimum confidence <span id="mcv" class="muted" aria-hidden="true" style="font-weight:400">${Math.round(S.settings.minConfidence * 100)}%</span></span><input type="range" id="mc" min="0.1" max="0.9" step="0.05" value="${S.settings.minConfidence}" aria-valuetext="${Math.round(S.settings.minConfidence * 100)} percent"></label>
       <div><a class="linkish" href="dashboard.html" target="_blank" rel="noopener">Open the community dashboard</a></div>
@@ -1497,6 +1526,7 @@ async function renderMore(page) {
     } else done(null, null);
   });
   $('#sClips').addEventListener('change', (e) => { S.settings.sendClips = e.target.checked; saveSettings(); announce('Sound clips ' + (e.target.checked ? 'on.' : 'off.')); });
+  $('#sClipsWifi').addEventListener('change', (e) => { S.settings.clipsWifi = e.target.checked; saveSettings(); announce(e.target.checked ? 'Clips wait for Wi-Fi.' : 'Clips go on any connection.'); if (!e.target.checked) retryClips(); });
   $('#nm').addEventListener('change', (e) => { S.settings.name = e.target.value.trim(); store.set('tnsSettings', S.settings); });
   $('#mc').addEventListener('input', (e) => { S.settings.minConfidence = +e.target.value; $('#mcv').textContent = Math.round(+e.target.value * 100) + '%'; e.target.setAttribute('aria-valuetext', Math.round(+e.target.value * 100) + ' percent'); store.set('tnsSettings', S.settings); });
   $('#clear').addEventListener('click', () => { if ($('#clear').dataset.sure) { deleteClips(S.walks.map((x) => x.id)); S.walks = []; store.set('tnsWalks', []); renderMore(page); } else { $('#clear').dataset.sure = '1'; $('#clear').textContent = 'Tap again to delete all walks'; } });
