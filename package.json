@@ -1,5 +1,6 @@
 {
   "name": "tns-birdwalk-android",
+  "version": "1.0.28",
   "private": true,
   "description": "Android wrapper for TNS Bird Walk. Only used by the 'Build Android app' workflow; the web app itself needs none of this.",
   "dependencies": {

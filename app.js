@@ -2,7 +2,9 @@
 {
 'use strict';
 const C = window.TNS_CONFIG;
-const APP_VERSION = 'v28';
+/* Version: major.feature.build. The build number goes up with every update; each feature release gets a bird's name,
+   Koel first, then A to Z: Barbet, Coucal, Drongo, Egret… package.json carries the same number for the Android app. */
+const APP_VERSION = '1.0.28', APP_CODENAME = 'Koel';
 const $ = (s, r = document) => r.querySelector(s);
 const view = $('#view');
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1483,7 +1485,7 @@ async function renderMore(page) {
     </div>
     <div class="pfpage${on('profile-credits')}">
     <div class="group noprint">
-      <p><b>TNS Bird Walk ${APP_VERSION}</b><br><span class="muted">${plural((C.routes || []).length, 'fixed route')} set in config.js</span></p>
+      <p><b>TNS Bird Walk ${APP_VERSION} “${APP_CODENAME}”</b><br><span class="muted">${plural((C.routes || []).length, 'fixed route')} set in config.js</span></p>
       <p><b>Bird model</b><br><span class="muted">${esc(modelText())}</span></p>
       <p class="muted">Sound identification by BirdNET+ V3.0 (Lasseck, Eibl, Klinck &amp; Kahl, 2026), Chemnitz University of Technology, Museum für Naturkunde Berlin and the K. Lisa Yang Center for Conservation Bioacoustics, Cornell Lab of Ornithology. Model weights: Apache License 2.0. <a href="https://doi.org/10.5281/zenodo.24362980">doi.org/10.5281/zenodo.24362980</a></p>
       <p class="muted">Built on BirdNET Live: Kahl, S., Börner, A., Mauermann, M., Seifert, R. C., Lasseck, M., Verdon, S., Wilhelm-Stein, T., Wood, C. M., Eibl, M., Müller, J. &amp; Klinck, H. (2026). <i>BirdNET Live app – Professional bioacoustics in your pocket.</i> <a href="https://github.com/birdnet-team/birdnet-live-app">github.com/birdnet-team/birdnet-live-app</a></p>

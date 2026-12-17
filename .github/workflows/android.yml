@@ -53,23 +53,43 @@ jobs:
       - name: Sync
         run: npx cap sync android
 
-      # The same signing key is kept between builds, so a new APK installs over the old one
-      - name: Signing key (kept between builds)
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: tns-birdwalk-debug-keystore-v1
-      - name: Make the signing key the first time
+      - name: App version from package.json (1.0.28 -> versionName 1.0.28, versionCode 28)
         run: |
-          mkdir -p ~/.android
-          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TNS Bird Walk test,O=Tirupati Nature Society,C=IN"
+          V=$(node -p "require('./package.json').version")
+          CODE=$(node -p "require('./package.json').version.split('.').pop()")
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName \"[^\"]*\"/versionName \"$V\"/" android/app/build.gradle
+          grep -E "versionCode|versionName" android/app/build.gradle
+          echo "APP_VERSION=$V" >> $GITHUB_ENV
 
       - name: Build the APK
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk ../TNS-Bird-Walk.apk
+          ./gradlew assembleRelease --no-daemon
+
+      # Signed with the TNS release key, kept as two repository secrets (Settings > Secrets and variables > Actions):
+      #   ANDROID_KEYSTORE_B64  the key file, as base64 text
+      #   ANDROID_KEY_PASSWORD  its password
+      # Without them the APK is signed with a throwaway key only to check the build, and nothing is published.
+      - name: Sign the APK
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.p12"
+            echo "PUBLISH=yes" >> $GITHUB_ENV
+          else
+            echo "::warning::No TNS release key in the repository secrets: signing with a throwaway key, not publishing."
+            KS_PASS=throwaway-check
+            keytool -genkeypair -storetype PKCS12 -keystore "$RUNNER_TEMP/release.p12" -storepass "$KS_PASS" -keypass "$KS_PASS" -alias tnsbirdwalk -keyalg RSA -keysize 2048 -validity 1 -dname "CN=check only"
+            echo "PUBLISH=no" >> $GITHUB_ENV
+          fi
+          "$BT/zipalign" -f -p 4 android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.p12" --ks-pass env:KS_PASS --ks-key-alias tnsbirdwalk --out TNS-Bird-Walk.apk aligned.apk
+          "$BT/apksigner" verify --print-certs TNS-Bird-Walk.apk | grep -i "SHA-256"
+          rm -f "$RUNNER_TEMP/release.p12" aligned.apk
 
       - name: Keep the APK with this run
         uses: actions/upload-artifact@v4
@@ -78,11 +98,13 @@ jobs:
           path: TNS-Bird-Walk.apk
 
       - name: Publish a download link (Releases)
+        if: env.PUBLISH == 'yes'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: android-test-${{ github.run_number }}
-          name: Android test build ${{ github.run_number }}
+          tag_name: android-${{ env.APP_VERSION }}-${{ github.run_number }}
+          name: TNS Bird Walk ${{ env.APP_VERSION }} (Android, build ${{ github.run_number }})
           prerelease: true
           body: |
-            TNS Bird Walk Android test app. Download TNS-Bird-Walk.apk on an Android phone, open it and allow "Install unknown apps" when asked.
+            TNS Bird Walk Android test app ${{ env.APP_VERSION }}. Download TNS-Bird-Walk.apk on an Android phone, open it and allow "Install unknown apps" when asked.
+            Signed with the TNS release key (SHA-256 B2:2C:86:11:51:96:35:52:37:51:29:D4:DD:31:68:86:CC:14:94:A3:09:9A:69:25:73:77:51:5A:01:3B:0E:34).
           files: TNS-Bird-Walk.apk
